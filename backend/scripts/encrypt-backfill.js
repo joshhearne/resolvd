@@ -133,6 +133,15 @@ const TARGETS = [
     ],
   },
   {
+    table: 'xero_connection',
+    pk: 'id',
+    cols: [
+      { plain: 'client_secret', enc: 'client_secret_enc', ctx: 'xero_connection.client_secret' },
+      { plain: 'access_token', enc: 'access_token_enc', ctx: 'xero_connection.access_token' },
+      { plain: 'refresh_token', enc: 'refresh_token_enc', ctx: 'xero_connection.refresh_token' },
+    ],
+  },
+  {
     table: 'external_alert_source',
     pk: 'id',
     cols: [

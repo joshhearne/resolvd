@@ -66,3 +66,34 @@ describe('formatDate', () => {
     expect(formatDate('2027-01-05', 'DD/MM/YYYY')).toBe('05/01/2027');
   });
 });
+
+describe('toApiInvoices', () => {
+  const items = [
+    { customer_id: 1, customer_name: 'Acme Bakery', kind: 'fee', description: 'Website design: flat fee', amount_cents: 75000, code: 'WEB-DESIGN' },
+    { customer_id: 1, customer_name: 'Acme Bakery', kind: 'time', description: 'ACM-2: Menu', minutes: 30, rate_cents: 7500, amount_cents: 3750, code: 'MANAGED' },
+    { customer_id: 2, customer_name: 'Zeta Co', kind: 'time', description: 'ZET-1: Printer', minutes: 1, rate_cents: 10001, amount_cents: 166 },
+  ];
+  const built = buildXeroInvoices(items, opts);
+
+  it('maps to ACCREC drafts with ISO dates, contact by name or id, and the tax code', () => {
+    const [a, z] = xe.toApiInvoices(built, opts, { contactIds: { 2: 'c-zeta' }, taxType: 'NONE' });
+    expect(a).toMatchObject({
+      Type: 'ACCREC', Contact: { Name: 'Acme Bakery' }, Date: '2027-01-31', DueDate: '2027-03-02',
+      LineAmountTypes: 'Exclusive', Status: 'DRAFT', CurrencyCode: 'USD',
+    });
+    expect(a.InvoiceNumber).toBeUndefined(); // Xero numbers them
+    expect(a.LineItems).toEqual([
+      { Description: 'Website design: flat fee', Quantity: 1, UnitAmount: 750, AccountCode: '200', ItemCode: 'WEB-DESIGN', TaxType: 'NONE' },
+      { Description: 'ACM-2: Menu', Quantity: 0.5, UnitAmount: 75, AccountCode: '200', ItemCode: 'MANAGED', TaxType: 'NONE' },
+    ]);
+    expect(z.Contact).toEqual({ ContactID: 'c-zeta' });
+    // Inexact hours × rate falls back to 1 × amount, hours in the text.
+    expect(z.LineItems[0]).toMatchObject({ Description: 'ZET-1: Printer (0.02 h)', Quantity: 1, UnitAmount: 1.66 });
+  });
+
+  it('can keep Resolvd numbers, set the status, and omit tax for the account default', () => {
+    const [a] = xe.toApiInvoices(built, { ...opts, status: 'AUTHORISED' }, { keepNumbers: true });
+    expect(a).toMatchObject({ InvoiceNumber: 'INV-1001', Status: 'AUTHORISED' });
+    expect(a.LineItems[0].TaxType).toBeUndefined();
+  });
+});

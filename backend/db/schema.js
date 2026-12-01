@@ -3991,6 +3991,52 @@ Thanks,
     await client.query(`ALTER TABLE time_tracking_settings ADD COLUMN IF NOT EXISTS xero_next_invoice_number INTEGER NOT NULL DEFAULT 1001`);
     await client.query(`ALTER TABLE time_tracking_settings ADD COLUMN IF NOT EXISTS xero_code_as TEXT NOT NULL DEFAULT 'item'`);
 
+    // Direct Xero connection (Admin → Time tracking → Xero). One org per
+    // install. The app's client secret and the OAuth tokens are encrypted
+    // through services/fields (FIELD_MAP.xero_connection).
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS xero_connection (
+        id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+        client_id TEXT,
+        client_secret TEXT,
+        client_secret_enc BYTEA,
+        scope_mode TEXT NOT NULL DEFAULT 'granular' CHECK (scope_mode IN ('granular', 'broad')),
+        push_status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (push_status IN ('DRAFT', 'AUTHORISED')),
+        access_token TEXT,
+        access_token_enc BYTEA,
+        refresh_token TEXT,
+        refresh_token_enc BYTEA,
+        expires_at TIMESTAMPTZ,
+        scope TEXT,
+        tenant_id TEXT,
+        tenant_name TEXT,
+        connection_id TEXT,
+        connected_at TIMESTAMPTZ,
+        connected_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+    await client.query(`INSERT INTO xero_connection (id) VALUES (1) ON CONFLICT DO NOTHING`);
+    // The Xero contact a customer company maps to, learnt from the first
+    // invoice pushed for it (so renaming either side doesn't duplicate it).
+    await client.query(`ALTER TABLE companies ADD COLUMN IF NOT EXISTS xero_contact_id TEXT`);
+    // Invoices created in Xero through the API.
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS xero_invoice_log (
+        id SERIAL PRIMARY KEY,
+        xero_invoice_id TEXT NOT NULL,
+        invoice_number TEXT,
+        company_id INTEGER REFERENCES companies(id) ON DELETE SET NULL,
+        contact_name TEXT,
+        total_cents INTEGER NOT NULL,
+        status TEXT,
+        entries INTEGER NOT NULL DEFAULT 0,
+        fees INTEGER NOT NULL DEFAULT 0,
+        pushed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        pushed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+
     // Which customer a ticket bills to. NULL → the customer its project is
     // linked to (when exactly one is).
     await client.query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS billing_company_id INTEGER REFERENCES companies(id) ON DELETE SET NULL`);
