@@ -7,12 +7,21 @@ import { behaviorLabel } from "./BillingAdmin";
 // type (how their time is priced) and a rate card, for a term. The
 // contract in force on the day time is logged prices that time. The
 // external reference (a Xero contact / QuickBooks customer id, a contract
-// number…) rides along on exports for an accounting system.
+// number…) rides along on exports for an accounting system. A contract
+// can also carry its own fee — a flat project fee billed once, or a
+// managed-service fee billed monthly — exported as its own line.
 
 const EMPTY = {
   name: "", billing_type_id: "", rate_card_id: "", starts_on: new Date().toISOString().slice(0, 10),
   ends_on: "", block_hours: "", block_period: "term", external_ref: "", notes: "", active: true,
+  fee_schedule: "none", fee_amount: "",
 };
+
+export function feeLabel(c) {
+  if (!c.fee_schedule || c.fee_schedule === "none" || !(Number(c.fee_amount) > 0)) return null;
+  const amt = Number(c.fee_amount).toFixed(2);
+  return c.fee_schedule === "monthly" ? `${amt} / month` : `${amt} flat fee`;
+}
 
 function fmtHours(minutes) {
   return `${(Math.round(((Number(minutes) || 0) / 60) * 100) / 100).toString()} h`;
@@ -32,6 +41,7 @@ function ContractForm({ initial, types, cards, onSave, onCancel }) {
       rate_card_id: f.rate_card_id ? Number(f.rate_card_id) : null,
       ends_on: f.ends_on || null,
       block_hours: block ? f.block_hours : null,
+      fee_amount: f.fee_schedule === "none" ? null : f.fee_amount,
     });
   }
 
@@ -86,6 +96,30 @@ function ContractForm({ initial, types, cards, onSave, onCancel }) {
               </select>
             </label>
           </>
+        )}
+        <label className="flex flex-col gap-1 text-xs text-fg-muted">
+          Contract fee
+          <select value={f.fee_schedule || "none"} onChange={(e) => set({ fee_schedule: e.target.value })} className="input py-1 text-sm">
+            <option value="none">None — bill time only</option>
+            <option value="one_time">One-time flat fee (on the start date)</option>
+            <option value="monthly">Monthly (on the start date's day)</option>
+          </select>
+        </label>
+        {f.fee_schedule && f.fee_schedule !== "none" && (
+          <label className="flex flex-col gap-1 text-xs text-fg-muted">
+            Fee amount
+            <input type="number" min="0" step="0.01" value={f.fee_amount ?? ""} onChange={(e) => set({ fee_amount: e.target.value })} className="input py-1 text-sm" placeholder="e.g. 750.00" />
+          </label>
+        )}
+        {f.fee_schedule && f.fee_schedule !== "none" && (
+          <p className="text-xs text-fg-dim sm:col-span-2">
+            {type?.behavior === "covered"
+              ? "Time logged under this contract is still tracked but bills $0 — the fee is the whole charge."
+              : type?.behavior === "prepaid_block"
+                ? "The fee pays for the block; time past the block bills as overage at the rate card."
+                : "The fee bills on top of any time this contract prices."}
+            {" "}It appears as its own row in the time export.
+          </p>
         )}
         <label className="flex flex-col gap-1 text-xs text-fg-muted sm:col-span-2">
           Notes
@@ -163,6 +197,7 @@ export default function CompanyContracts({ company }) {
                   ...EMPTY, ...c,
                   starts_on: c.starts_on.slice(0, 10), ends_on: c.ends_on ? c.ends_on.slice(0, 10) : "",
                   rate_card_id: c.rate_card_id ?? "", block_hours: c.block_hours ?? "",
+                  fee_schedule: c.fee_schedule || "none", fee_amount: c.fee_amount ?? "",
                 }}
                 types={types} cards={cards} onSave={save} onCancel={() => setEditing(null)}
               />
@@ -185,6 +220,7 @@ export default function CompanyContracts({ company }) {
               <div className="text-xs text-fg-muted mt-1 flex flex-wrap gap-x-4 gap-y-0.5">
                 <span>{c.starts_on.slice(0, 10)} → {c.ends_on ? c.ends_on.slice(0, 10) : "open-ended"}</span>
                 <span>Rate card: {c.rate_card_name || "default"}</span>
+                {feeLabel(c) && <span>Fee: <b className="text-fg">{feeLabel(c)}</b></span>}
                 {c.external_code && <span>Code: <span className="font-mono">{c.external_code}</span></span>}
                 {c.external_ref && <span>Ref: <span className="font-mono">{c.external_ref}</span></span>}
               </div>

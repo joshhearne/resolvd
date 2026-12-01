@@ -638,6 +638,7 @@ function startScheduler() {
 // current rules, computed per ticket over the entries in the range (so a
 // ticket minimum applies once per ticket per export). Ticket-minimum
 // top-ups get their own row so they can become their own invoice line.
+// In MSP mode, contract fees due in the range follow as their own rows.
 async function exportCsv({ from, to, approvedOnly = false }) {
   const start = new Date(from);
   const end = new Date(to);
@@ -690,7 +691,7 @@ async function exportCsv({ from, to, approvedOnly = false }) {
 
   const head = ['Ticket', 'Title', 'Project', 'Technician', 'Work type', 'Start', 'End',
     'Logged minutes', 'Billable', 'Billable minutes', 'Visibility', 'Approved', 'Invoiced', 'Note'];
-  if (priced) {
+  if (msp) {
     head.push('Customer', 'Contract', 'Contract ref', 'Bill type', 'Bill type code', 'Rate card',
       'Hours', 'Coverage', 'Covered minutes', 'Rate', 'Amount', 'Currency');
   }
@@ -724,6 +725,22 @@ async function exportCsv({ from, to, approvedOnly = false }) {
         0, c('yes'), priced ? t.billable_minutes : t.minutes, '', '', '',
         c(`Top-up to the ${settings.billing_ticket_minimum}-minute ticket minimum${t.key && t.key !== 'ticket' ? ` (${t.key})` : ''}`),
         ...pricedCols(ticketId, priced ? t : null),
+      ].join(','));
+    }
+  }
+  // MSP mode: contract fees (a flat project fee, a monthly managed fee)
+  // that fall in the range get a row each, apart from time. Not time, so
+  // never subject to approval.
+  if (msp) {
+    const fees = await require('./billing').contractFeesBetween(start, end, tz);
+    for (const f of fees) {
+      const k = f.contract;
+      const what = f.period === 'once' ? 'Flat fee' : `Monthly fee (${f.period})`;
+      lines.push([
+        '', c(`${k.name} — ${what}`), '', '', c('Contract fee'), c(f.day), '',
+        0, c('yes'), 0, '', '', '', c(what),
+        c(f.customer_name), c(k.name), c(k.external_ref), c(k.billing_type_name), c(k.external_code), '',
+        '', c('contract_fee'), 0, money(f.amount_cents), money(f.amount_cents), c(settings.billing_currency),
       ].join(','));
     }
   }

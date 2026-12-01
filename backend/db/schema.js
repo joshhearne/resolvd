@@ -3949,6 +3949,15 @@ Thanks,
       )
     `);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_contracts_company ON contracts(company_id)`);
+    // A contract's own fee, separate from time: a flat project fee billed
+    // once (on the start date) or a recurring fee billed every month (on
+    // the start date's day). Exported as its own line; time on a covered
+    // contract still bills $0 alongside it.
+    await client.query(`ALTER TABLE contracts ADD COLUMN IF NOT EXISTS fee_amount NUMERIC(10,2)`);
+    await client.query(`ALTER TABLE contracts ADD COLUMN IF NOT EXISTS fee_schedule TEXT NOT NULL DEFAULT 'none'`);
+    await client.query(`DO $$ BEGIN
+      ALTER TABLE contracts ADD CONSTRAINT contracts_fee_schedule_check CHECK (fee_schedule IN ('none', 'one_time', 'monthly'));
+    EXCEPTION WHEN duplicate_object THEN NULL; END $$`);
     // One row per alert sent, so each contract warns once per block period
     // per level ('threshold', 'exhausted').
     await client.query(`
