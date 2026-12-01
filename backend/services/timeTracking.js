@@ -743,6 +743,22 @@ async function exportCsv({ from, to, approvedOnly = false }) {
         '', c('contract_fee'), 0, money(f.amount_cents), money(f.amount_cents), c(settings.billing_currency),
       ].join(','));
     }
+    // Products on contracts due in the range (invoiced or not: this is the
+    // record of what was due, not an invoice run).
+    const products = await require('./products').chargesBetween(
+      rules.localDay(start, tz), rules.localDay(end, tz), { includeInvoiced: true }
+    );
+    const { quantityLabel } = require('./products');
+    for (const p of products) {
+      const k = p.contract;
+      const what = `${p.product.name}: ${quantityLabel(p.quantity, p.product.unit_label)}${p.period === 'once' ? '' : ` (${p.period})`}`;
+      lines.push([
+        '', c(`${k.name} — ${what}`), '', '', c('Product'), c(p.day), '',
+        0, c('yes'), 0, '', '', c(p.invoice_ref || ''), c(p.custom_price ? `${what}, customer price` : what),
+        c(p.customer_name), c(k.name), c(k.external_ref), c(k.billing_type_name), c(p.product.code), '',
+        '', c('product'), 0, money(p.unit_price_cents), money(p.amount_cents), c(settings.billing_currency),
+      ].join(','));
+    }
   }
   return `\uFEFF${lines.join('\r\n')}\r\n`;
 }

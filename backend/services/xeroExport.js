@@ -35,7 +35,11 @@ function fmtHours(minutes) {
 // reproduces the priced amount to the cent; otherwise (odd minutes,
 // multipliers) as 1 × amount so the invoice total always matches Resolvd.
 function qtyAndUnit(item) {
-  if (item.kind !== 'fee' && item.minutes > 0 && item.rate_cents > 0) {
+  if (item.kind === 'product' && item.quantity > 0) {
+    const qty = Math.round(item.quantity * 10000) / 10000;
+    if (Math.round(qty * item.unit_cents) === item.amount_cents) return { quantity: qty, unit_cents: item.unit_cents, exact: true };
+  }
+  if (item.kind !== 'fee' && item.kind !== 'product' && item.minutes > 0 && item.rate_cents > 0) {
     const qty = Math.round((item.minutes / 60) * 10000) / 10000;
     if (Math.round(qty * item.rate_cents) === item.amount_cents) {
       return { quantity: qty, unit_cents: item.rate_cents, exact: true };
@@ -44,8 +48,9 @@ function qtyAndUnit(item) {
   return { quantity: 1, unit_cents: item.amount_cents, exact: false };
 }
 
-// items: [{ customer_id, customer_name, kind: 'time'|'topup'|'fee',
-//           description, minutes?, rate_cents?, amount_cents, code?,
+// items: [{ customer_id, customer_name, kind: 'time'|'topup'|'fee'|'product',
+//           description, minutes?, rate_cents?, quantity?, unit_cents?
+//           (products), amount_cents, code?,
 //           sort_key? }]
 // opts:  { invoiceDate (YYYY-MM-DD), dueDays, dateFormat, prefix,
 //          nextNumber, accountCode, taxType, codeAs, currency, reference }
@@ -61,7 +66,7 @@ function buildXeroInvoices(items, opts) {
 
   const invoiceDate = formatDate(opts.invoiceDate, opts.dateFormat);
   const dueDate = formatDate(addDays(opts.invoiceDate, Number(opts.dueDays) || 0), opts.dateFormat);
-  const kindOrder = { fee: 0, time: 1, topup: 2 };
+  const kindOrder = { fee: 0, product: 1, time: 2, topup: 3 };
   let n = Number(opts.nextNumber) || 1;
   const invoices = [];
   const rows = [XERO_HEADERS.map(csvCell).join(',')];

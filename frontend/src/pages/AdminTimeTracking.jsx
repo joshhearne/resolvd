@@ -7,6 +7,7 @@ import SaveBar from "../components/SaveBar";
 import { RateCardsCard, BillingTypesCard, UtilisationCard, MspOffNote } from "../components/BillingAdmin";
 import NumberInput from "../components/NumberInput";
 import XeroExportCard from "../components/XeroExportCard";
+import { ProductsCard } from "../components/ProductsAdmin";
 
 // Org-wide technician time tracking policy. Techs log time with a
 // required note; the note lands as a private (handler-only) ticket note
@@ -555,6 +556,7 @@ export default function AdminTimeTracking() {
         <>
           <RateCardsCard currency={s.billing_currency} />
           <BillingTypesCard />
+          <ProductsCard />
           <UtilisationCard />
         </>
       ) : (

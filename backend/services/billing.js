@@ -306,8 +306,10 @@ async function cleanContract(body, existing) {
 async function listContracts(companyId) {
   const rows = await loadContracts([companyId]);
   const tz = await orgTz();
+  const lines = await require('./products').linesForContracts(rows);
   for (const c of rows) {
     if (c.behavior === 'prepaid_block') c.block_usage = await blockUsage(c, tz);
+    c.products = lines[c.id] || [];
   }
   return rows;
 }
@@ -474,6 +476,22 @@ async function xeroInvoices({ from, to, approvedOnly = false, invoiceDate }) {
       description: `${f.contract.name}: ${f.period === 'once' ? 'flat fee' : `monthly fee, ${f.period}`}`,
     });
   }
+  // Products on contracts due in the range and not invoiced before.
+  const rules0 = require('./timeTrackingRules');
+  const charges = await require('./products').chargesBetween(
+    rules0.localDay(start, tz), rules0.localDay(end, tz)
+  );
+  for (const p of charges) {
+    if (!(p.amount_cents > 0)) continue;
+    custIds.add(p.contract.company_id);
+    items.push({
+      customer_id: p.contract.company_id, kind: 'product', amount_cents: p.amount_cents,
+      quantity: p.quantity, unit_cents: p.unit_price_cents,
+      code: p.product.code || null, sort_key: `${p.product.name}|${p.day}`,
+      product: { line_id: p.line_id, period: p.period, quantity: p.quantity, unit_price: p.unit_price_cents / 100 },
+      description: `${p.product.name}: ${require('./products').quantityLabel(p.quantity, p.product.unit_label)}${p.period === 'once' ? '' : `, ${p.period}`}`,
+    });
+  }
 
   let names = {};
   if (custIds.size) {
@@ -500,6 +518,7 @@ async function xeroInvoices({ from, to, approvedOnly = false, invoiceDate }) {
     number: inv.number,
     entry_ids: [...new Set(inv.items.flatMap((it) => it.entry_ids || []))],
     fees: inv.items.filter((it) => it.fee).map((it) => it.fee),
+    products: inv.items.filter((it) => it.product).map((it) => it.product),
   }));
   const token = crypto.createHash('sha256').update(built.csv).digest('hex').slice(0, 32);
   return {
@@ -511,7 +530,7 @@ async function xeroInvoices({ from, to, approvedOnly = false, invoiceDate }) {
     unassigned_entries: unassigned,
     invoices: built.invoices.map((inv, i) => ({
       number: inv.number, customer_id: inv.customer_id, customer_name: inv.customer_name,
-      lines: inv.lines, total_cents: inv.total_cents, entries: cover[i].entry_ids.length, fees: cover[i].fees.length,
+      lines: inv.lines, total_cents: inv.total_cents, entries: cover[i].entry_ids.length, fees: cover[i].fees.length + cover[i].products.length,
     })),
     cover,
     built,
@@ -537,6 +556,15 @@ async function recordInvoiced(client, cover, number) {
       `INSERT INTO contract_fee_invoices (contract_id, period, invoice_ref) VALUES ($1, $2, $3)
        ON CONFLICT DO NOTHING`,
       [f.contract_id, f.period, number]
+    );
+    fees += ins.rowCount;
+  }
+  // Product charges count with fees in the summary.
+  for (const p of cover.products || []) {
+    const ins = await client.query(
+      `INSERT INTO contract_product_invoices (contract_product_id, period, quantity, unit_price, invoice_ref)
+       VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
+      [p.line_id, p.period, p.quantity, p.unit_price, number]
     );
     fees += ins.rowCount;
   }
@@ -588,7 +616,8 @@ async function unmarkXeroInvoiced(numbers) {
     [refs]
   );
   const f = await pool.query('DELETE FROM contract_fee_invoices WHERE invoice_ref = ANY($1::text[])', [refs]);
-  return { entries: e.rowCount, fees: f.rowCount };
+  const p = await pool.query('DELETE FROM contract_product_invoices WHERE invoice_ref = ANY($1::text[])', [refs]);
+  return { entries: e.rowCount, fees: f.rowCount + p.rowCount };
 }
 
 // --- Ticket → customer -----------------------------------------------------

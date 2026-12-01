@@ -193,3 +193,32 @@ describe('contractFees', () => {
     expect(br.contractFees({ ...design, fee_schedule: 'none' }, '2026-01-01', '2028-01-01')).toEqual([]);
   });
 });
+
+describe('productChargeDays / productPrice', () => {
+  const contract = { active: true, starts_on: '2027-01-15', ends_on: null };
+  it('bills monthly lines on the contract day once the line has started', () => {
+    const line = { billing: 'monthly', starts_on: '2027-02-20', ends_on: null };
+    expect(br.productChargeDays(contract, line, '2027-01-01', '2027-05-01')).toEqual([
+      { day: '2027-03-15', period: '2027-03' }, { day: '2027-04-15', period: '2027-04' },
+    ]);
+  });
+  it('stops at the line end and the contract end', () => {
+    const line = { billing: 'monthly', starts_on: '2027-01-15', ends_on: '2027-03-14' };
+    expect(br.productChargeDays(contract, line, '2027-01-01', '2027-06-01').map((d) => d.day)).toEqual(['2027-01-15', '2027-02-15']);
+    expect(br.productChargeDays({ ...contract, ends_on: '2027-02-01' }, { billing: 'monthly', starts_on: '2027-01-15' }, '2027-01-01', '2027-06-01')).toHaveLength(1);
+  });
+  it('bills one-time lines once on their start date inside the term', () => {
+    const line = { billing: 'one_time', starts_on: '2027-02-03' };
+    expect(br.productChargeDays(contract, line, '2027-02-01', '2027-03-01')).toEqual([{ day: '2027-02-03', period: 'once' }]);
+    expect(br.productChargeDays(contract, line, '2027-03-01', '2027-04-01')).toEqual([]);
+    expect(br.productChargeDays(contract, { billing: 'one_time', starts_on: '2027-01-01' }, '2026-12-01', '2027-02-01')).toEqual([]);
+  });
+  it('nothing for inactive contracts', () => {
+    expect(br.productChargeDays({ ...contract, active: false }, { billing: 'monthly' }, '2027-01-01', '2028-01-01')).toEqual([]);
+  });
+  it('uses the customer override, else list price', () => {
+    const mdr = { id: 5, unit_price: '8.99' };
+    expect(br.productPrice(mdr, {})).toEqual({ cents: 899, custom: false });
+    expect(br.productPrice(mdr, { 5: '8.00' })).toEqual({ cents: 800, custom: true });
+  });
+});

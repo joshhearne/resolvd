@@ -4037,6 +4037,63 @@ Thanks,
       )
     `);
 
+    // Products / services resold on contracts (RMM, MDR, email security…):
+    // what they cost the MSP and what they sell for. A customer can have
+    // its own price for a product, which beats the list price on every
+    // contract of theirs. Contract lines put a quantity of a product on a
+    // contract; monthly lines bill on the contract's monthly day, one-time
+    // lines once on the line's start date.
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS products (
+        id SERIAL PRIMARY KEY,
+        name TEXT NOT NULL,
+        code TEXT,
+        description TEXT,
+        unit_label TEXT NOT NULL DEFAULT 'each',
+        billing TEXT NOT NULL DEFAULT 'monthly' CHECK (billing IN ('monthly', 'one_time')),
+        unit_cost NUMERIC(10,2) NOT NULL DEFAULT 0,
+        unit_price NUMERIC(10,2) NOT NULL DEFAULT 0,
+        active BOOLEAN NOT NULL DEFAULT TRUE,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS customer_product_prices (
+        company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+        product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+        unit_price NUMERIC(10,2) NOT NULL,
+        note TEXT,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (company_id, product_id)
+      )
+    `);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS contract_products (
+        id SERIAL PRIMARY KEY,
+        contract_id INTEGER NOT NULL REFERENCES contracts(id) ON DELETE CASCADE,
+        product_id INTEGER NOT NULL REFERENCES products(id),
+        quantity NUMERIC(10,2) NOT NULL DEFAULT 1 CHECK (quantity > 0),
+        starts_on DATE NOT NULL DEFAULT CURRENT_DATE,
+        ends_on DATE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_contract_products_contract ON contract_products(contract_id)`);
+    // Product charges already invoiced (per line and period: 'once' or the
+    // month), with the quantity and price billed, so nothing bills twice.
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS contract_product_invoices (
+        contract_product_id INTEGER NOT NULL REFERENCES contract_products(id) ON DELETE CASCADE,
+        period TEXT NOT NULL,
+        quantity NUMERIC(10,2) NOT NULL,
+        unit_price NUMERIC(10,2) NOT NULL,
+        invoice_ref TEXT,
+        invoiced_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (contract_product_id, period)
+      )
+    `);
+
     // Which customer a ticket bills to. NULL → the customer its project is
     // linked to (when exactly one is).
     await client.query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS billing_company_id INTEGER REFERENCES companies(id) ON DELETE SET NULL`);

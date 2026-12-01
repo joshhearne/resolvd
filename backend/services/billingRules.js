@@ -239,6 +239,33 @@ function contractFees(contract, fromDay, untilDay) {
   return out;
 }
 
+// Charge dates for a product line on a contract in [fromDay, untilDay).
+// Monthly lines bill on the contract's monthly day (its start date's day)
+// from the first such day on/after the line starts; one-time lines bill
+// once on the line's start date. Both stop at the line's or the
+// contract's end. Each: { day, period: 'once' | 'YYYY-MM' }.
+function productChargeDays(contract, line, fromDay, untilDay) {
+  if (!contract || contract.active === false || !line) return [];
+  const lineStart = toDay(line.starts_on) || toDay(contract.starts_on);
+  const lineEnd = toDay(line.ends_on) || null;
+  const okLine = (d) => d >= lineStart && (!lineEnd || d <= lineEnd);
+  if (line.billing === 'one_time') {
+    const cEnd = toDay(contract.ends_on) || null;
+    const ok = lineStart >= fromDay && lineStart < untilDay && lineStart >= toDay(contract.starts_on) && (!cEnd || lineStart <= cEnd);
+    return ok ? [{ day: lineStart, period: 'once' }] : [];
+  }
+  // Reuse the monthly fee schedule (any positive amount) for the days.
+  return contractFees({ ...contract, fee_schedule: 'monthly', fee_amount: 1 }, fromDay, untilDay)
+    .filter((f) => okLine(f.day))
+    .map(({ day, period }) => ({ day, period }));
+}
+
+// A customer's price for a product: their override, else the list price.
+function productPrice(product, overrides) {
+  const o = overrides && overrides[product.id];
+  return o != null ? { cents: toCents(o), custom: true } : { cents: toCents(product.unit_price), custom: false };
+}
+
 // How full a prepaid block is: null (fine), 'threshold' (at or past the
 // alert percentage) or 'exhausted' (used up). A 0 percent threshold
 // turns the early warning off; 'exhausted' still reports.
@@ -271,6 +298,8 @@ module.exports = {
   BEHAVIORS,
   FEE_SCHEDULES,
   contractFees,
+  productChargeDays,
+  productPrice,
   toCents,
   resolveRate,
   hoursClass,
