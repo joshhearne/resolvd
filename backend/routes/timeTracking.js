@@ -175,6 +175,7 @@ const xeroParams = (q) => ({
   to: q.to,
   approvedOnly: q.approved_only === '1' || q.approved_only === true,
   invoiceDate: q.invoice_date || null,
+  recurringMonth: q.recurring_month || null,
 });
 async function requireMsp(req, res, next) {
   if (await billingSvc.isMspMode()) return next();

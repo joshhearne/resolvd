@@ -37,6 +37,8 @@ export default function XeroExportCard({ v, set, dirty, onSettingsChanged }) {
   const [from, setFrom] = useState(ymd(new Date(now.getFullYear(), now.getMonth() - 1, 1)));
   const [to, setTo] = useState(ymd(new Date(now.getFullYear(), now.getMonth(), 0)));
   const [invoiceDate, setInvoiceDate] = useState("");
+  // Recurring charges (contract fees, products) bill in advance: this month.
+  const [recurringMonth, setRecurringMonth] = useState(ymd(now).slice(0, 7));
   const [approvedOnly, setApprovedOnly] = useState(!!v.billing_require_approval);
   const [preview, setPreview] = useState(null);
   const [download, setDownload] = useState(null); // { token, params }
@@ -69,6 +71,7 @@ export default function XeroExportCard({ v, set, dirty, onSettingsChanged }) {
     const p = { from: start.toISOString(), to: end.toISOString() };
     if (approvedOnly) p.approved_only = "1";
     if (invoiceDate) p.invoice_date = invoiceDate;
+    if (recurringMonth) p.recurring_month = recurringMonth;
     return p;
   }
 
@@ -160,10 +163,13 @@ export default function XeroExportCard({ v, set, dirty, onSettingsChanged }) {
       <div>
         <h3 className="text-sm font-semibold text-fg mb-1">Xero invoices</h3>
         <p className="text-xs text-fg-muted">
-          Everything not yet invoiced in a range becomes one invoice per
-          customer, with a line per ticket for billed time, ticket minimums,
-          and contract fees (flat or monthly). Covered time and time inside a
-          prepaid block bill $0 and are left off. Connected to Xero, push the
+          One invoice per customer with everything not yet invoiced: billable
+          time from the date range (in arrears, defaulting to last month), and
+          contract fees and products due through the chosen month (in advance,
+          defaulting to this month, and catching up anything missed in the
+          last year). Customers with no tickets still get their recurring
+          charges. Covered time and time inside a prepaid block bill $0 and
+          are left off. Connected to Xero, push the
           invoices straight in; or download a CSV for Xero's import
           (Business → Invoices → Import) and mark it as invoiced afterwards.
           Either way nothing bills twice.
@@ -206,11 +212,14 @@ export default function XeroExportCard({ v, set, dirty, onSettingsChanged }) {
       <div className="border-t border-border pt-3 space-y-3">
         {dirty && <p className="text-xs text-amber-700 dark:text-amber-300">Save your changes first: exports use the saved settings.</p>}
         <div className="flex flex-wrap items-end gap-2 text-sm">
-          <Field label="Time from">
+          <Field label="Billable time from">
             <input type="date" value={from} onChange={(e) => { setFrom(e.target.value); reset(); }} className="input py-1 w-40" />
           </Field>
           <Field label="to">
             <input type="date" value={to} onChange={(e) => { setTo(e.target.value); reset(); }} className="input py-1 w-40" />
+          </Field>
+          <Field label="Contract fees & products through">
+            <input type="month" value={recurringMonth} onChange={(e) => { setRecurringMonth(e.target.value); reset(); }} className="input py-1 w-40" title="Fees and products due up to the end of this month that haven't been invoiced yet" />
           </Field>
           <Field label="Invoice date">
             <input type="date" value={invoiceDate} onChange={(e) => { setInvoiceDate(e.target.value); reset(); }} className="input py-1 w-40" title="Blank: the last day of the range" />

@@ -13,6 +13,13 @@ const httpError = (status, message) => Object.assign(new Error(message), { httpS
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const BILLING = ['monthly', 'one_time'];
 
+// Today in the organisation's timezone (not the server's UTC date, which
+// is already tomorrow on a US evening).
+async function orgToday() {
+  const b = await require('./branding').getBranding().catch(() => null);
+  return br.toDay(require('./timeTrackingRules').localDay(new Date(), b?.timezone || 'UTC'));
+}
+
 // --- Catalog ---------------------------------------------------------------
 
 async function listProducts() {
@@ -203,7 +210,13 @@ async function addLine(companyId, contractId, body) {
   const p = (await pool.query('SELECT active FROM products WHERE id = $1', [v.product_id])).rows[0];
   if (!p) bad('Product not found');
   if (!p.active) bad('That product is retired');
-  if (!v.starts_on) v.starts_on = c.starts_on > new Date().toISOString().slice(0, 10) ? c.starts_on : new Date().toISOString().slice(0, 10);
+  // Default start: today, or the contract's start if that's later. A line
+  // added in the contract's first month starts with the contract, so the
+  // first month bills even if it's added after the monthly day.
+  if (!v.starts_on) {
+    const today = await orgToday();
+    v.starts_on = c.starts_on >= today || c.starts_on.slice(0, 7) === today.slice(0, 7) ? c.starts_on : today;
+  }
   if (v.ends_on && v.ends_on < v.starts_on) bad('End date is before the start date');
   const keys = ['contract_id', ...Object.keys(v)];
   await pool.query(
@@ -241,8 +254,8 @@ async function removeLine(companyId, contractId, lineId) {
   const billed = await pool.query('SELECT 1 FROM contract_product_invoices WHERE contract_product_id = $1 LIMIT 1', [lineId]);
   if (billed.rows[0]) {
     const r = await pool.query(
-      `UPDATE contract_products SET ends_on = GREATEST(starts_on, CURRENT_DATE) WHERE id = $1 AND contract_id = $2`,
-      [lineId, contractId]
+      `UPDATE contract_products SET ends_on = GREATEST(starts_on, $3::date) WHERE id = $1 AND contract_id = $2`,
+      [lineId, contractId, await orgToday()]
     );
     if (!r.rowCount) throw httpError(404, 'Line not found');
     return { ended: true };
