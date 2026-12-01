@@ -208,7 +208,8 @@ export function ContractProducts({ company, contract, products, currency, onChan
   const [qty, setQty] = useState("1");
   const money = (c) => formatMoney(c, currency);
   const base = `/api/billing/companies/${company.id}/contracts/${contract.id}/products`;
-  const today = new Date().toISOString().slice(0, 10);
+  const now = new Date();
+  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
   const lines = contract.products || [];
   const live = lines.filter((l) => !l.ends_on || l.ends_on >= today);
   const monthly = live.filter((l) => l.billing === "monthly");
@@ -261,7 +262,7 @@ export function ContractProducts({ company, contract, products, currency, onChan
                   </td>
                   <td className="py-0.5 pr-2 text-right">
                     <input
-                      type="number" min="0.01" step="1" defaultValue={Number(l.quantity)} disabled={ended}
+                      type="number" min="0" step="any" defaultValue={Number(l.quantity)} disabled={ended}
                       onBlur={(e) => setQuantity(l, e.target.value)}
                       className="input py-0 px-1 w-16 text-right text-xs" aria-label={`${l.product_name} quantity`}
                     />
@@ -294,7 +295,7 @@ export function ContractProducts({ company, contract, products, currency, onChan
           <option value="">Add product…</option>
           {products.filter((p) => p.active).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
         </select>
-        <input type="number" min="0.01" step="1" value={qty} onChange={(e) => setQty(e.target.value)} className="input py-0.5 text-xs w-16" aria-label="Quantity" />
+        <input type="number" min="0" step="any" value={qty} onChange={(e) => setQty(e.target.value)} className="input py-0.5 text-xs w-16" aria-label="Quantity" />
         <button type="submit" className="btn btn-sm btn-secondary" disabled={!pid}>Add</button>
       </form>
     </div>

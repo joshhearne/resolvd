@@ -92,6 +92,7 @@ router.post('/push', ...admin, async (req, res) => {
       from: b.from, to: b.to,
       approvedOnly: b.approved_only === '1' || b.approved_only === true,
       invoiceDate: b.invoice_date || null,
+      recurringMonth: b.recurring_month || null,
     }, b.token, req.session.user.id));
   } catch (e) { fail(res, e, 'push'); }
 });

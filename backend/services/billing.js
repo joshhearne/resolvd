@@ -349,11 +349,11 @@ async function deleteContract(companyId, id) {
 
 // Contract fees (flat or monthly) falling on days in [from, to), as
 // export rows. Only active contracts with a fee.
-async function contractFeesBetween(from, to, tz) {
+async function contractFeesBetween(from, to, tz, { days = false } = {}) {
   const zone = tz || await orgTz();
   const rules = require('./timeTrackingRules');
-  const fromDay = rules.localDay(new Date(from), zone);
-  const untilDay = rules.localDay(new Date(to), zone);
+  const fromDay = days ? from : rules.localDay(new Date(from), zone);
+  const untilDay = days ? to : rules.localDay(new Date(to), zone);
   const r = await pool.query(
     `SELECT c.*, to_char(c.starts_on, 'YYYY-MM-DD') AS starts_on, to_char(c.ends_on, 'YYYY-MM-DD') AS ends_on,
             bt.name AS billing_type_name, bt.behavior, bt.external_code,
@@ -387,7 +387,23 @@ const xero = require('./xeroExport');
 // contracts, ticket-minimum top-ups, and contract fees due in the range.
 // Returns the CSV, a per-invoice summary, what each invoice covers (for
 // markXeroInvoiced) and a token identifying exactly this set.
-async function xeroInvoices({ from, to, approvedOnly = false, invoiceDate }) {
+// The window for recurring charges (contract fees, products): everything
+// due through the end of `recurringMonth` ('YYYY-MM'; default this month)
+// that isn't invoiced yet, looking back up to 12 months so a missed run
+// catches up. Recurring charges bill in advance, time in arrears, so a
+// run on the 1st takes last month's time and this month's charges.
+function recurringWindow(recurringMonth, tz) {
+  const rules = require('./timeTrackingRules');
+  const month = recurringMonth || rules.localDay(new Date(), tz).slice(0, 7);
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(String(month))) bad('Recurring month must be YYYY-MM');
+  const [y, m] = month.split('-').map(Number);
+  const pad = (n) => String(n).padStart(2, '0');
+  const untilDay = m === 12 ? `${y + 1}-01-01` : `${y}-${pad(m + 1)}-01`;
+  const fromDay = `${y - 1}-${pad(m)}-01`;
+  return { month, fromDay, untilDay };
+}
+
+async function xeroInvoices({ from, to, approvedOnly = false, invoiceDate, recurringMonth }) {
   const start = new Date(from);
   const end = new Date(to);
   if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end <= start) bad('Give a valid from / to range');
@@ -459,7 +475,8 @@ async function xeroInvoices({ from, to, approvedOnly = false, invoiceDate }) {
     }
   }
   // Contract fees due in the range and not invoiced before.
-  const fees = await contractFeesBetween(start, end, tz);
+  const recurring = recurringWindow(recurringMonth, tz);
+  const fees = await contractFeesBetween(recurring.fromDay, recurring.untilDay, tz, { days: true });
   const done = fees.length
     ? new Set((await pool.query(
       'SELECT contract_id, period FROM contract_fee_invoices WHERE contract_id = ANY($1::int[])',
@@ -477,10 +494,7 @@ async function xeroInvoices({ from, to, approvedOnly = false, invoiceDate }) {
     });
   }
   // Products on contracts due in the range and not invoiced before.
-  const rules0 = require('./timeTrackingRules');
-  const charges = await require('./products').chargesBetween(
-    rules0.localDay(start, tz), rules0.localDay(end, tz)
-  );
+  const charges = await require('./products').chargesBetween(recurring.fromDay, recurring.untilDay);
   for (const p of charges) {
     if (!(p.amount_cents > 0)) continue;
     custIds.add(p.contract.company_id);
@@ -525,6 +539,7 @@ async function xeroInvoices({ from, to, approvedOnly = false, invoiceDate }) {
     csv: built.csv,
     token,
     invoice_date: day,
+    recurring_month: recurring.month,
     next_number: built.nextNumber,
     currency: settings.billing_currency,
     unassigned_entries: unassigned,
