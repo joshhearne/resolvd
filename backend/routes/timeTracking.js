@@ -183,7 +183,7 @@ async function requireMsp(req, res, next) {
 
 settingsRouter.get('/xero/preview', requireAuth, requireRole('Admin', 'Manager'), requireMsp, async (req, res) => {
   try {
-    const { csv, cover, ...summary } = await billingSvc.xeroInvoices(xeroParams(req.query));
+    const { csv, cover, built, opts, ...summary } = await billingSvc.xeroInvoices(xeroParams(req.query));
     res.json(summary);
   } catch (err) { fail(res, err, 'xero preview'); }
 });

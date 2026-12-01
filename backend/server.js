@@ -213,6 +213,7 @@ app.use('/api/ticket-schedules', require('./routes/ticketSchedules'));
 app.use('/api/tasks', require('./routes/tasks'));
 app.use('/api/time-tracking', require('./routes/timeTracking').settingsRouter);
 app.use('/api/billing', require('./routes/billing'));
+app.use('/api/integrations/xero', require('./routes/xero'));
 
 // Health check
 app.get('/health', (req, res) => res.json({ ok: true }));

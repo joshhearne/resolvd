@@ -484,7 +484,7 @@ async function xeroInvoices({ from, to, approvedOnly = false, invoiceDate }) {
   for (const it of items) it.customer_name = names[it.customer_id];
 
   const day = invoiceDate || rules.localDay(new Date(end.getTime() - 1), tz);
-  const built = xero.buildXeroInvoices(items, {
+  const opts = {
     invoiceDate: day,
     dueDays: settings.xero_due_days,
     dateFormat: settings.xero_date_format,
@@ -494,7 +494,8 @@ async function xeroInvoices({ from, to, approvedOnly = false, invoiceDate }) {
     taxType: settings.xero_tax_type,
     codeAs: settings.xero_code_as,
     currency: settings.billing_currency,
-  });
+  };
+  const built = xero.buildXeroInvoices(items, opts);
   const cover = built.invoices.map((inv) => ({
     number: inv.number,
     entry_ids: [...new Set(inv.items.flatMap((it) => it.entry_ids || []))],
@@ -513,7 +514,33 @@ async function xeroInvoices({ from, to, approvedOnly = false, invoiceDate }) {
       lines: inv.lines, total_cents: inv.total_cents, entries: cover[i].entry_ids.length, fees: cover[i].fees.length,
     })),
     cover,
+    built,
+    opts,
   };
+}
+
+// Lock one invoice's time as invoiced under `number` and record its
+// fees. Runs inside the caller's transaction.
+async function recordInvoiced(client, cover, number) {
+  let entries = 0;
+  let fees = 0;
+  if (cover.entry_ids.length) {
+    const u = await client.query(
+      `UPDATE time_entries SET invoiced_at = NOW(), invoice_ref = $2
+        WHERE id = ANY($1::int[]) AND invoiced_at IS NULL`,
+      [cover.entry_ids, number]
+    );
+    entries = u.rowCount;
+  }
+  for (const f of cover.fees) {
+    const ins = await client.query(
+      `INSERT INTO contract_fee_invoices (contract_id, period, invoice_ref) VALUES ($1, $2, $3)
+       ON CONFLICT DO NOTHING`,
+      [f.contract_id, f.period, number]
+    );
+    fees += ins.rowCount;
+  }
+  return { entries, fees };
 }
 
 // After the CSV is imported into Xero: lock its time as invoiced (with
@@ -532,22 +559,9 @@ async function markXeroInvoiced(params, token) {
   try {
     await client.query('BEGIN');
     for (const inv of x.cover) {
-      if (inv.entry_ids.length) {
-        const u = await client.query(
-          `UPDATE time_entries SET invoiced_at = NOW(), invoice_ref = $2
-            WHERE id = ANY($1::int[]) AND invoiced_at IS NULL`,
-          [inv.entry_ids, inv.number]
-        );
-        entries += u.rowCount;
-      }
-      for (const f of inv.fees) {
-        const ins = await client.query(
-          `INSERT INTO contract_fee_invoices (contract_id, period, invoice_ref) VALUES ($1, $2, $3)
-           ON CONFLICT DO NOTHING`,
-          [f.contract_id, f.period, inv.number]
-        );
-        fees += ins.rowCount;
-      }
+      const n = await recordInvoiced(client, inv, inv.number);
+      entries += n.entries;
+      fees += n.fees;
     }
     await client.query(
       'UPDATE time_tracking_settings SET xero_next_invoice_number = GREATEST(xero_next_invoice_number, $1) WHERE id = 1',
@@ -1081,6 +1095,7 @@ module.exports = {
   xeroInvoices,
   markXeroInvoiced,
   unmarkXeroInvoiced,
+  recordInvoiced,
   createContract,
   updateContract,
   deleteContract,

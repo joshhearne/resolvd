@@ -1,12 +1,15 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import toast from "react-hot-toast";
 import { api } from "../utils/api";
 import NumberInput from "./NumberInput";
+import XeroConnection, { xeroInvoiceUrl } from "./XeroConnection";
 
 // Admin → Time tracking → Xero invoices (MSP mode). Builds Xero's
 // sales-invoice import CSV from everything not yet invoiced in a range:
 // one invoice per customer with a line per ticket (billed time), ticket
-// minimums, and contract fees. After the import into Xero, "Mark as
+// minimums, and contract fees. Connected to Xero, "Push to Xero" creates
+// them through the API and records them in one step. Otherwise, after the
+// CSV import, "Mark as
 // invoiced" locks that time and records the fees so they never export
 // again. Settings here save with the page's Save bar.
 
@@ -39,6 +42,23 @@ export default function XeroExportCard({ v, set, dirty, onSettingsChanged }) {
   const [download, setDownload] = useState(null); // { token, params }
   const [marked, setMarked] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [xero, setXero] = useState(null); // connection status
+  const [pushed, setPushed] = useState(null);
+  const [log, setLog] = useState([]);
+
+  const loadLog = () => api.get("/api/integrations/xero/log").then(setLog).catch(() => {});
+  useEffect(() => {
+    api.get("/api/integrations/xero/status").then(setXero).catch(() => {});
+    loadLog();
+    // Back from Xero's sign-in screen.
+    const q = new URLSearchParams(window.location.search);
+    if (q.get("xero_connected")) toast.success(`Connected to ${q.get("xero_connected")}`);
+    if (q.get("xero_error")) toast.error(q.get("xero_error"));
+    if (q.get("xero_connected") || q.get("xero_error")) {
+      window.history.replaceState(null, "", window.location.pathname + window.location.hash);
+      document.getElementById("xero")?.scrollIntoView();
+    }
+  }, []);
 
   function params() {
     const [fy, fm, fd] = from.split("-").map(Number);
@@ -52,7 +72,23 @@ export default function XeroExportCard({ v, set, dirty, onSettingsChanged }) {
     return p;
   }
 
-  function reset() { setPreview(null); setDownload(null); setMarked(null); }
+  function reset() { setPreview(null); setDownload(null); setMarked(null); setPushed(null); }
+
+  async function runPush() {
+    if (!preview?.invoices?.length) return;
+    const n = preview.invoices.length;
+    if (!window.confirm(`Create ${n} invoice(s) in ${xero.tenant_name || "Xero"} as ${xero.push_status === "AUTHORISED" ? "approved" : "drafts"}, totalling ${money(total, preview.currency)}? Their time locks and their fees won't bill again.`)) return;
+    setBusy(true);
+    try {
+      const r = await api.post("/api/integrations/xero/push", { ...params(), token: preview.token });
+      setPushed(r);
+      setPreview(null);
+      loadLog();
+      if (r.failed) toast.error(`${r.created} created, ${r.failed} not created. See below.`);
+      else toast.success(`${r.created} invoice(s) created in Xero`);
+    } catch (e) { toast.error(e.message); }
+    finally { setBusy(false); }
+  }
 
   async function runPreview() {
     setBusy(true);
@@ -120,18 +156,21 @@ export default function XeroExportCard({ v, set, dirty, onSettingsChanged }) {
   const total = (preview?.invoices || []).reduce((n, i) => n + i.total_cents, 0);
 
   return (
-    <div className="bg-surface border border-border rounded-lg p-4 space-y-4">
+    <div id="xero" className="bg-surface border border-border rounded-lg p-4 space-y-4">
       <div>
         <h3 className="text-sm font-semibold text-fg mb-1">Xero invoices</h3>
         <p className="text-xs text-fg-muted">
-          A CSV for Xero's sales-invoice import (Business → Invoices → Import)
-          of everything not yet invoiced in the range: one draft invoice per
+          Everything not yet invoiced in a range becomes one invoice per
           customer, with a line per ticket for billed time, ticket minimums,
           and contract fees (flat or monthly). Covered time and time inside a
-          prepaid block bill $0 and are left off. After the import works,
-          mark the export as invoiced so nothing bills twice.
+          prepaid block bill $0 and are left off. Connected to Xero, push the
+          invoices straight in; or download a CSV for Xero's import
+          (Business → Invoices → Import) and mark it as invoiced afterwards.
+          Either way nothing bills twice.
         </p>
       </div>
+
+      {xero && <XeroConnection status={xero} onChange={setXero} />}
 
       <div className="grid gap-3 sm:grid-cols-3">
         <Field label="Sales account code" help="Xero account for each line, e.g. 200 Sales.">
@@ -147,7 +186,7 @@ export default function XeroExportCard({ v, set, dirty, onSettingsChanged }) {
             <option value="none">Nowhere</option>
           </select>
         </Field>
-        <Field label="Date format" help="Match your Xero organisation's region.">
+        <Field label="Date format" help="CSV only. Match your Xero organisation's region.">
           <select value={v.xero_date_format || "MM/DD/YYYY"} onChange={(e) => set({ xero_date_format: e.target.value })} className="input py-1 text-sm">
             <option value="MM/DD/YYYY">MM/DD/YYYY (US)</option>
             <option value="DD/MM/YYYY">DD/MM/YYYY</option>
@@ -156,7 +195,7 @@ export default function XeroExportCard({ v, set, dirty, onSettingsChanged }) {
         <Field label="Due after (days)">
           <NumberInput min="0" max="365" value={v.xero_due_days} onChange={(n) => set({ xero_due_days: n })} className="input py-1 text-sm" />
         </Field>
-        <Field label="Invoice numbers" help="Set the next number to follow on from Xero's.">
+        <Field label="Invoice numbers" help="CSV only (pushed invoices take Xero's next number). Follow on from Xero's.">
           <span className="flex gap-1">
             <input value={v.xero_invoice_prefix ?? ""} onChange={(e) => set({ xero_invoice_prefix: e.target.value })} className="input py-1 text-sm font-mono w-20" aria-label="Prefix" />
             <NumberInput min="1" value={v.xero_next_invoice_number} onChange={(n) => set({ xero_next_invoice_number: n })} className="input py-1 text-sm font-mono flex-1" aria-label="Next number" />
@@ -183,7 +222,17 @@ export default function XeroExportCard({ v, set, dirty, onSettingsChanged }) {
         </div>
         <div className="flex flex-wrap gap-2">
           <button onClick={runPreview} disabled={busy || dirty} className="btn btn-sm btn-secondary">Preview</button>
-          <button onClick={runDownload} disabled={busy || dirty} className="btn btn-sm btn-primary">Download Xero CSV</button>
+          {xero?.connected && (
+            <button
+              onClick={runPush}
+              disabled={busy || dirty || !preview?.invoices?.length}
+              title={preview ? "" : "Preview first, then push what you see"}
+              className="btn btn-sm btn-primary"
+            >
+              Push to Xero
+            </button>
+          )}
+          <button onClick={runDownload} disabled={busy || dirty} className={`btn btn-sm ${xero?.connected ? "btn-secondary" : "btn-primary"}`}>Download Xero CSV</button>
           {download && (
             <button onClick={runMark} disabled={busy} className="btn btn-sm btn-secondary">Imported OK: mark as invoiced</button>
           )}
@@ -228,6 +277,21 @@ export default function XeroExportCard({ v, set, dirty, onSettingsChanged }) {
             </div>
           )
         )}
+        {pushed && (
+          <ul className="text-sm space-y-1">
+            {pushed.results.map((r, i) => (
+              <li key={i} className={r.ok ? "" : "text-red-700 dark:text-red-400"}>
+                {r.ok ? "✓" : "✗"} {r.customer_name}: {money(r.total_cents, preview?.currency || v.billing_currency)}
+                {r.ok && (
+                  <> as <a href={xeroInvoiceUrl(r.xero_invoice_id)} target="_blank" rel="noreferrer" className="text-brand hover:underline font-mono">{r.invoice_number || "invoice"}</a>
+                    <span className="text-xs text-fg-muted"> ({r.entries} entries, {r.fees} fees)</span></>
+                )}
+                {!r.ok && <span className="block text-xs">{r.error}</span>}
+              </li>
+            ))}
+            {pushed.failed > 0 && <li className="text-xs text-fg-muted">Fix what Xero reported, then preview and push again. Only the ones not created are sent.</li>}
+          </ul>
+        )}
         {preview?.unassigned_entries > 0 && (
           <p className="text-xs text-amber-700 dark:text-amber-300">
             {preview.unassigned_entries} billable item(s) aren't linked to a customer and were left out. Link the ticket's project
@@ -235,6 +299,27 @@ export default function XeroExportCard({ v, set, dirty, onSettingsChanged }) {
           </p>
         )}
       </div>
+
+      {log.length > 0 && (
+        <details className="border-t border-border pt-3">
+          <summary className="text-xs text-fg-muted cursor-pointer">Recently created in Xero ({log.length})</summary>
+          <table className="w-full text-sm mt-2">
+            <tbody>
+              {log.map((l) => (
+                <tr key={l.id} className="border-b border-border/60">
+                  <td className="py-1 pr-3 font-mono">
+                    <a href={xeroInvoiceUrl(l.xero_invoice_id)} target="_blank" rel="noreferrer" className="text-brand hover:underline">{l.invoice_number || "invoice"}</a>
+                  </td>
+                  <td className="py-1 pr-3">{l.contact_name}</td>
+                  <td className="py-1 pr-3 text-right tabular-nums">{money(l.total_cents, v.billing_currency)}</td>
+                  <td className="py-1 pr-3 text-xs text-fg-muted">{l.status}</td>
+                  <td className="py-1 text-xs text-fg-muted">{new Date(l.pushed_at).toLocaleString()}{l.pushed_by_name ? ` · ${l.pushed_by_name}` : ""}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </details>
+      )}
     </div>
   );
 }

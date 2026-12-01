@@ -170,6 +170,17 @@ The same App Registration powers SSO and OAuth-connected email backends. For ema
 
 Add `https://yourdomain/api/email-backends/oauth/callback` to the OAuth client's authorized redirect URIs for the email-backend flow. Workspace + consumer support is controlled in **Admin → Authentication** (`google_workspace_domain` + `google_allow_consumer`).
 
+### Xero (MSP billing)
+
+Optional. Admins can enter the Xero app's client ID and secret in **Admin → Time tracking → Xero invoices** instead (stored encrypted when encryption is on).
+
+| Variable | Description |
+|---|---|
+| `XERO_CLIENT_ID` | Client ID of your Xero app (developer.xero.com → My Apps → New app, type **Web app**) |
+| `XERO_CLIENT_SECRET` | Its client secret |
+
+Register `https://yourdomain/api/integrations/xero/callback` as the app's redirect URI (it uses `FRONTEND_URL`). The app asks for `offline_access`, `accounting.invoices`, `accounting.contacts` and `accounting.settings.read`. Older apps that still use the broad `accounting.transactions` scope can switch the scope set on the same card. The server needs outbound HTTPS to `login.xero.com`, `identity.xero.com` and `api.xero.com`.
+
 ### Encryption
 
 | Variable | Description |

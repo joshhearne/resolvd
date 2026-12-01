@@ -100,4 +100,40 @@ function buildXeroInvoices(items, opts) {
   return { csv: `${rows.join('\r\n')}\r\n`, invoices, nextNumber: n };
 }
 
-module.exports = { XERO_HEADERS, buildXeroInvoices, formatDate, addDays, qtyAndUnit };
+// The same invoices as Xero API payloads (POST /api.xro/2.0/Invoices).
+// `built` is buildXeroInvoices' result. Xero numbers the invoices itself
+// unless `keepNumbers`. `contactIds` maps customer id → Xero ContactID
+// (else Xero matches the contact by name, creating it if new);
+// `taxType` is the Xero TaxType code (not its display name).
+function toApiInvoices(built, opts, { contactIds = {}, taxType = '', keepNumbers = false } = {}) {
+  const due = addDays(opts.invoiceDate, Number(opts.dueDays) || 0);
+  return built.invoices.map((inv) => {
+    const contact = contactIds[inv.customer_id] ? { ContactID: contactIds[inv.customer_id] } : { Name: inv.customer_name };
+    const payload = {
+      Type: 'ACCREC',
+      Contact: contact,
+      Date: opts.invoiceDate,
+      DueDate: due,
+      LineAmountTypes: 'Exclusive',
+      Status: opts.status || 'DRAFT',
+      LineItems: inv.items.map((it) => {
+        const { quantity, unit_cents: unit, exact } = qtyAndUnit(it);
+        const line = {
+          Description: !exact && it.minutes > 0 ? `${it.description} (${fmtHours(it.minutes)})` : it.description,
+          Quantity: quantity,
+          UnitAmount: unit / 100,
+          AccountCode: (opts.codeAs === 'account' && it.code) || opts.accountCode || undefined,
+        };
+        if (opts.codeAs === 'item' && it.code) line.ItemCode = it.code;
+        if (taxType) line.TaxType = taxType;
+        return line;
+      }),
+    };
+    if (opts.currency) payload.CurrencyCode = opts.currency;
+    if (opts.reference) payload.Reference = opts.reference;
+    if (keepNumbers) payload.InvoiceNumber = inv.number;
+    return payload;
+  });
+}
+
+module.exports = { XERO_HEADERS, buildXeroInvoices, toApiInvoices, formatDate, addDays, qtyAndUnit };

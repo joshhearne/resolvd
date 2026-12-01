@@ -106,6 +106,11 @@ const FIELD_MAP = {
   vendor_support_channels: {
     notes: 'notes_enc',
   },
+  xero_connection: {
+    client_secret: 'client_secret_enc',
+    access_token: 'access_token_enc',
+    refresh_token: 'refresh_token_enc',
+  },
 };
 
 // Build a column/value patch for a write. `plainObj` carries the human-
