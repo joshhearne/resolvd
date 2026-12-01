@@ -398,7 +398,7 @@ function ExportCard({ msp, requireApproval }) {
         logged and billable minutes (using the rules above), visibility and
         note. Ticket-minimum top-ups appear as their own rows. Defaults to last
         month.
-        {msp && " In MSP mode each row also carries the customer, contract and its reference, bill type and its code, rate, coverage and amount — ready to pass through to your accounting system."}
+        {msp && " In MSP mode each row also carries the customer, contract and its reference, bill type and its code, rate, coverage and amount, and contract fees due in the range (flat or monthly) get a row each — ready to pass through to your accounting system."}
       </p>
       <div className="flex flex-wrap items-center gap-2 text-sm">
         <input type="date" value={from} onChange={(e) => setFrom(e.target.value)} className="input py-1 w-40" aria-label="From" />

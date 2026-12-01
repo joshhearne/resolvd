@@ -167,3 +167,29 @@ describe('blockAlertLevel', () => {
     expect(blockAlertLevel(10, 0, 80)).toBe(null);
   });
 });
+
+describe('contractFees', () => {
+  const design = { active: true, fee_schedule: 'one_time', fee_amount: '750.00', starts_on: '2026-12-01', ends_on: null };
+  const managed = { active: true, fee_schedule: 'monthly', fee_amount: '150.00', starts_on: '2027-01-15', ends_on: null };
+
+  it('bills a flat fee once, on the start date', () => {
+    expect(br.contractFees(design, '2026-12-01', '2027-01-01')).toEqual([{ day: '2026-12-01', period: 'once', amount_cents: 75000 }]);
+    expect(br.contractFees(design, '2027-01-01', '2027-02-01')).toEqual([]);
+  });
+
+  it('bills a monthly fee on the start day each month in range', () => {
+    expect(br.contractFees(managed, '2027-01-01', '2027-04-01').map((f) => f.day)).toEqual(['2027-01-15', '2027-02-15', '2027-03-15']);
+    expect(br.contractFees(managed, '2027-02-01', '2027-03-01')).toEqual([{ day: '2027-02-15', period: '2027-02', amount_cents: 15000 }]);
+  });
+
+  it('clamps to the last day of short months and stops at the end date', () => {
+    const c = { ...managed, starts_on: '2027-01-31', ends_on: '2027-03-30' };
+    expect(br.contractFees(c, '2027-01-01', '2027-06-01').map((f) => f.day)).toEqual(['2027-01-31', '2027-02-28']);
+  });
+
+  it('charges nothing when inactive, without a fee, or with no schedule', () => {
+    expect(br.contractFees({ ...design, active: false }, '2026-01-01', '2028-01-01')).toEqual([]);
+    expect(br.contractFees({ ...design, fee_amount: null }, '2026-01-01', '2028-01-01')).toEqual([]);
+    expect(br.contractFees({ ...design, fee_schedule: 'none' }, '2026-01-01', '2028-01-01')).toEqual([]);
+  });
+});

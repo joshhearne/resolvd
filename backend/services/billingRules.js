@@ -13,6 +13,9 @@
 //                        overage at the rate
 //        covered       → counted, but $0 (managed / flat-fee customers)
 //        non_billable  → not billable at all
+//   3. contractFees(): a contract's own fee, apart from time — a flat
+//      fee once on its start date, or a fee every month on the start
+//      date's day (clamped to the month's last day) until it ends.
 //      The rate is the rate card's most specific match (tech + work
 //      type → work type → tech → card base), times the card's
 //      after-hours or weekend multiplier when the unit starts outside the
@@ -204,6 +207,38 @@ function toDay(v) {
   return String(v).slice(0, 10);
 }
 
+const FEE_SCHEDULES = ['none', 'one_time', 'monthly'];
+
+// Fee lines a contract charges on days in [fromDay, untilDay) (YYYY-MM-DD,
+// untilDay exclusive). Each: { day, period, amount_cents } where period is
+// 'once' or the month ('2026-12'). Inactive contracts charge nothing.
+function contractFees(contract, fromDay, untilDay) {
+  const out = [];
+  if (!contract || contract.active === false) return out;
+  const cents = toCents(contract.fee_amount);
+  if (cents <= 0) return out;
+  const start = toDay(contract.starts_on);
+  const end = toDay(contract.ends_on) || null;
+  if (!start) return out;
+  const inRange = (d) => d >= fromDay && d < untilDay && (!end || d <= end);
+  if (contract.fee_schedule === 'one_time') {
+    if (inRange(start)) out.push({ day: start, period: 'once', amount_cents: cents });
+    return out;
+  }
+  if (contract.fee_schedule !== 'monthly') return out;
+  const [sy, sm, sd] = start.split('-').map(Number);
+  const pad = (n) => String(n).padStart(2, '0');
+  for (let i = 0; i < 1200; i += 1) {
+    const y = sy + Math.floor((sm - 1 + i) / 12);
+    const m = ((sm - 1 + i) % 12) + 1;
+    const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    const day = `${y}-${pad(m)}-${pad(Math.min(sd, last))}`;
+    if (day >= untilDay || (end && day > end)) break;
+    if (inRange(day)) out.push({ day, period: `${y}-${pad(m)}`, amount_cents: cents });
+  }
+  return out;
+}
+
 // How full a prepaid block is: null (fine), 'threshold' (at or past the
 // alert percentage) or 'exhausted' (used up). A 0 percent threshold
 // turns the early warning off; 'exhausted' still reports.
@@ -234,6 +269,8 @@ function multiplier(v, label) {
 
 module.exports = {
   BEHAVIORS,
+  FEE_SCHEDULES,
+  contractFees,
   toCents,
   resolveRate,
   hoursClass,

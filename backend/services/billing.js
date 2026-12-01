@@ -280,6 +280,21 @@ async function cleanContract(body, existing) {
     if (typeof body.active !== 'boolean') bad('active must be true or false');
     out.active = body.active;
   }
+  if (body.fee_schedule !== undefined) {
+    if (!br.FEE_SCHEDULES.includes(body.fee_schedule)) bad('Fee must be none, one-time or monthly');
+    out.fee_schedule = body.fee_schedule;
+  }
+  if (body.fee_amount !== undefined) {
+    out.fee_amount = body.fee_amount == null || body.fee_amount === '' ? null : br.money(body.fee_amount, 'Fee');
+  }
+  // A fee schedule needs its amount; no schedule clears it.
+  const schedule = out.fee_schedule ?? existing?.fee_schedule ?? 'none';
+  if (schedule === 'none') {
+    if (out.fee_schedule !== undefined || out.fee_amount !== undefined) out.fee_amount = null;
+  } else {
+    const fee = out.fee_amount !== undefined ? out.fee_amount : existing?.fee_amount;
+    if (!(Number(fee) > 0)) bad('Enter the fee amount');
+  }
   // A prepaid block needs its hours.
   const btId = out.billing_type_id ?? existing?.billing_type_id;
   const bt = (await pool.query('SELECT behavior FROM billing_types WHERE id = $1', [btId])).rows[0];
@@ -328,6 +343,36 @@ async function deleteContract(companyId, id) {
   const r = await pool.query('DELETE FROM contracts WHERE id = $1 AND company_id = $2', [id, companyId]);
   if (!r.rowCount) throw httpError(404, 'Contract not found');
   return { deleted: true };
+}
+
+// Contract fees (flat or monthly) falling on days in [from, to), as
+// export rows. Only active contracts with a fee.
+async function contractFeesBetween(from, to, tz) {
+  const zone = tz || await orgTz();
+  const rules = require('./timeTrackingRules');
+  const fromDay = rules.localDay(new Date(from), zone);
+  const untilDay = rules.localDay(new Date(to), zone);
+  const r = await pool.query(
+    `SELECT c.*, to_char(c.starts_on, 'YYYY-MM-DD') AS starts_on, to_char(c.ends_on, 'YYYY-MM-DD') AS ends_on,
+            bt.name AS billing_type_name, bt.behavior, bt.external_code,
+            co.name AS company_name, co.name_enc AS company_name_enc
+       FROM contracts c
+       JOIN billing_types bt ON bt.id = c.billing_type_id
+       JOIN companies co ON co.id = c.company_id
+      WHERE c.active AND c.fee_schedule <> 'none' AND c.fee_amount > 0
+        AND c.starts_on < $2::date AND (c.ends_on IS NULL OR c.ends_on >= $1::date)
+      ORDER BY c.company_id, c.starts_on`,
+    [fromDay, untilDay]
+  );
+  const names = r.rows.map((c) => ({ id: c.company_id, name: c.company_name, name_enc: c.company_name_enc }));
+  await decryptRows('companies', names);
+  const out = [];
+  r.rows.forEach((c, i) => {
+    for (const f of br.contractFees(c, fromDay, untilDay)) {
+      out.push({ ...f, contract: c, customer_name: names[i].name });
+    }
+  });
+  return out.sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0));
 }
 
 // --- Ticket → customer -----------------------------------------------------
@@ -830,6 +875,7 @@ module.exports = {
   updateBillingType: (id, body) => writeBillingType(id, body),
   deleteBillingType,
   listContracts,
+  contractFeesBetween,
   createContract,
   updateContract,
   deleteContract,
