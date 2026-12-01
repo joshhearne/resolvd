@@ -10,6 +10,13 @@
 //   DELETE /api/time-tracking/work-types/:id      — Admin (retires it if entries use it)
 //   GET    /api/time-tracking/export?from=&to=    — Admin/Manager, CSV of entries ending in [from, to)
 //                                                    (&approved_only=1; MSP mode adds pricing columns)
+//   GET    /api/time-tracking/xero/preview?from=&to=&approved_only=&invoice_date= — Admin/Manager, MSP mode:
+//                                                    the invoices an export would hold (+ token)
+//   GET    /api/time-tracking/xero/export?…        — same, as Xero's sales-invoice import CSV
+//                                                    (X-Export-Token header)
+//   POST   /api/time-tracking/xero/mark           — Admin { from, to, approved_only?, invoice_date?, token }:
+//                                                    lock that time as invoiced, record its fees
+//   POST   /api/time-tracking/xero/unmark         — Admin { invoice_numbers: [] }
 //
 //   GET    /api/tickets/:id/time                  — entries + totals + caller's timer
 //                                                    (+ `billing` for Admin/Manager in MSP mode)
@@ -160,6 +167,45 @@ settingsRouter.get('/export', requireAuth, requireRole('Admin', 'Manager'), asyn
     res.setHeader('Content-Disposition', `attachment; filename="time-entries-${day(req.query.from)}-to-${day(req.query.to)}.csv"`);
     res.send(csv);
   } catch (err) { fail(res, err, 'export'); }
+});
+
+// Xero invoice export (MSP mode only).
+const xeroParams = (q) => ({
+  from: q.from,
+  to: q.to,
+  approvedOnly: q.approved_only === '1' || q.approved_only === true,
+  invoiceDate: q.invoice_date || null,
+});
+async function requireMsp(req, res, next) {
+  if (await billingSvc.isMspMode()) return next();
+  res.status(400).json({ error: 'Turn on MSP mode (customer companies) to export invoices' });
+}
+
+settingsRouter.get('/xero/preview', requireAuth, requireRole('Admin', 'Manager'), requireMsp, async (req, res) => {
+  try {
+    const { csv, cover, ...summary } = await billingSvc.xeroInvoices(xeroParams(req.query));
+    res.json(summary);
+  } catch (err) { fail(res, err, 'xero preview'); }
+});
+
+settingsRouter.get('/xero/export', requireAuth, requireRole('Admin', 'Manager'), requireMsp, async (req, res) => {
+  try {
+    const x = await billingSvc.xeroInvoices(xeroParams(req.query));
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="xero-invoices-${x.invoice_date}.csv"`);
+    res.setHeader('X-Export-Token', x.token);
+    res.send(x.csv);
+  } catch (err) { fail(res, err, 'xero export'); }
+});
+
+settingsRouter.post('/xero/mark', requireAuth, requireRole('Admin'), requireMsp, async (req, res) => {
+  try { res.json(await billingSvc.markXeroInvoiced(xeroParams(req.body || {}), req.body?.token)); }
+  catch (err) { fail(res, err, 'xero mark'); }
+});
+
+settingsRouter.post('/xero/unmark', requireAuth, requireRole('Admin'), requireMsp, async (req, res) => {
+  try { res.json(await billingSvc.unmarkXeroInvoiced(req.body?.invoice_numbers)); }
+  catch (err) { fail(res, err, 'xero unmark'); }
 });
 
 ticketRouter.get('/:id/time', requireAuth, requireTicketHandler, async (req, res) => {
