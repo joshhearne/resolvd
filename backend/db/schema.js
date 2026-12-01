@@ -3971,6 +3971,26 @@ Thanks,
       )
     `);
 
+    // Contract fees already put on an invoice (one row per contract and
+    // fee period: 'once' or the month), so an export never bills one twice.
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS contract_fee_invoices (
+        contract_id INTEGER NOT NULL REFERENCES contracts(id) ON DELETE CASCADE,
+        period TEXT NOT NULL,
+        invoice_ref TEXT,
+        invoiced_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (contract_id, period)
+      )
+    `);
+    // Xero invoice export defaults (Admin → Time tracking → Xero invoices).
+    await client.query(`ALTER TABLE time_tracking_settings ADD COLUMN IF NOT EXISTS xero_account_code TEXT NOT NULL DEFAULT '200'`);
+    await client.query(`ALTER TABLE time_tracking_settings ADD COLUMN IF NOT EXISTS xero_tax_type TEXT NOT NULL DEFAULT ''`);
+    await client.query(`ALTER TABLE time_tracking_settings ADD COLUMN IF NOT EXISTS xero_date_format TEXT NOT NULL DEFAULT 'MM/DD/YYYY'`);
+    await client.query(`ALTER TABLE time_tracking_settings ADD COLUMN IF NOT EXISTS xero_due_days INTEGER NOT NULL DEFAULT 30`);
+    await client.query(`ALTER TABLE time_tracking_settings ADD COLUMN IF NOT EXISTS xero_invoice_prefix TEXT NOT NULL DEFAULT 'INV-'`);
+    await client.query(`ALTER TABLE time_tracking_settings ADD COLUMN IF NOT EXISTS xero_next_invoice_number INTEGER NOT NULL DEFAULT 1001`);
+    await client.query(`ALTER TABLE time_tracking_settings ADD COLUMN IF NOT EXISTS xero_code_as TEXT NOT NULL DEFAULT 'item'`);
+
     // Which customer a ticket bills to. NULL → the customer its project is
     // linked to (when exactly one is).
     await client.query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS billing_company_id INTEGER REFERENCES companies(id) ON DELETE SET NULL`);

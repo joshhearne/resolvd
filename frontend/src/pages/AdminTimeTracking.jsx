@@ -6,6 +6,7 @@ import { useBranding } from "../context/BrandingContext";
 import SaveBar from "../components/SaveBar";
 import { RateCardsCard, BillingTypesCard, UtilisationCard, MspOffNote } from "../components/BillingAdmin";
 import NumberInput from "../components/NumberInput";
+import XeroExportCard from "../components/XeroExportCard";
 
 // Org-wide technician time tracking policy. Techs log time with a
 // required note; the note lands as a private (handler-only) ticket note
@@ -560,6 +561,12 @@ export default function AdminTimeTracking() {
         <MspOffNote />
       )}
       <ExportCard msp={msp} requireApproval={s.billing_require_approval} />
+      {msp && (
+        <XeroExportCard
+          v={v} set={set} dirty={dirty}
+          onSettingsChanged={() => api.get("/api/time-tracking/settings").then(setS).catch(() => {})}
+        />
+      )}
 
       {/* Saves the settings cards; the list cards (work types, rate
           cards, bill types) save as they're edited. */}

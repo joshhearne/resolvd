@@ -28,7 +28,17 @@ const DEFAULT_SETTINGS = Object.freeze({
   billing_currency: 'USD',
   billing_block_alert_percent: 80,
   edit_lock_days: 0,
+  xero_account_code: '200',
+  xero_tax_type: '',
+  xero_date_format: 'MM/DD/YYYY',
+  xero_due_days: 30,
+  xero_invoice_prefix: 'INV-',
+  xero_next_invoice_number: 1001,
+  xero_code_as: 'item',
 });
+
+const XERO_DATE_FORMATS = ['MM/DD/YYYY', 'DD/MM/YYYY'];
+const XERO_CODE_AS = ['item', 'account', 'none'];
 
 const OVERLAP_POLICIES = ['allow', 'warn', 'block'];
 const REPRICE_MODES = ['uninvoiced', 'at_log'];
@@ -255,6 +265,31 @@ function cleanSettingsPatch(body) {
     const n = Number(body.edit_lock_days);
     if (!Number.isInteger(n) || n < 0 || n > 365) bad('edit_lock_days must be 0–365');
     out.edit_lock_days = n;
+  }
+  for (const key of ['xero_account_code', 'xero_tax_type', 'xero_invoice_prefix']) {
+    if (body[key] !== undefined) {
+      const v = String(body[key] ?? '').trim();
+      if (v.length > 50) bad(`${key} is too long`);
+      out[key] = v;
+    }
+  }
+  if (body.xero_date_format !== undefined) {
+    if (!XERO_DATE_FORMATS.includes(body.xero_date_format)) bad('xero_date_format is invalid');
+    out.xero_date_format = body.xero_date_format;
+  }
+  if (body.xero_code_as !== undefined) {
+    if (!XERO_CODE_AS.includes(body.xero_code_as)) bad('xero_code_as is invalid');
+    out.xero_code_as = body.xero_code_as;
+  }
+  if (body.xero_due_days !== undefined) {
+    const n = Number(body.xero_due_days);
+    if (!Number.isInteger(n) || n < 0 || n > 365) bad('xero_due_days must be 0–365');
+    out.xero_due_days = n;
+  }
+  if (body.xero_next_invoice_number !== undefined) {
+    const n = Number(body.xero_next_invoice_number);
+    if (!Number.isInteger(n) || n < 1 || n > 999999999) bad('xero_next_invoice_number must be a positive whole number');
+    out.xero_next_invoice_number = n;
   }
   for (const key of ['billing_session_minimum', 'billing_ticket_minimum']) {
     if (body[key] !== undefined) {

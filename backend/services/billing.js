@@ -375,6 +375,208 @@ async function contractFeesBetween(from, to, tz) {
   return out.sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0));
 }
 
+// --- Xero invoice export ------------------------------------------------------
+
+const crypto = require('crypto');
+const xero = require('./xeroExport');
+
+// Everything not yet invoiced in [from, to) as Xero invoices: billable
+// time that ended in the range (approved only, if asked) priced through
+// contracts, ticket-minimum top-ups, and contract fees due in the range.
+// Returns the CSV, a per-invoice summary, what each invoice covers (for
+// markXeroInvoiced) and a token identifying exactly this set.
+async function xeroInvoices({ from, to, approvedOnly = false, invoiceDate }) {
+  const start = new Date(from);
+  const end = new Date(to);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end <= start) bad('Give a valid from / to range');
+  if (end - start > 366 * 86400000) bad('Range is limited to one year');
+  if (invoiceDate && !DATE_RE.test(String(invoiceDate))) bad('Invoice date must be YYYY-MM-DD');
+  const tz = await orgTz();
+  const settings = await tt.getSettings();
+  const rules = require('./timeTrackingRules');
+
+  const r = await pool.query(
+    `SELECT e.id, e.ticket_id, t.internal_ref, t.title, t.title_enc
+       FROM time_entries e
+       JOIN tickets t ON t.id = e.ticket_id
+      WHERE e.billable AND e.invoiced_at IS NULL
+        AND e.ended_at >= $1 AND e.ended_at < $2
+        ${approvedOnly ? 'AND e.approved_at IS NOT NULL' : ''}
+      ORDER BY e.started_at, e.id`,
+    [start, end]
+  );
+  await decryptRows('tickets', r.rows);
+  const tickets = new Map(r.rows.map((e) => [e.ticket_id, e]));
+  const entryIds = new Set(r.rows.map((e) => e.id));
+  const priced = tickets.size ? await priceTickets([...tickets.keys()], { tz }) : { byEntry: {}, topUps: {}, customers: {} };
+
+  const custIds = new Set();
+  const items = [];
+  let unassigned = 0;
+  const ticketLabel = (t, id) => (t?.internal_ref ? `${t.internal_ref}: ` : `Ticket ${id}: `);
+  // Time: one line per ticket, contract and rate (after-hours time at a
+  // multiplied rate gets its own line).
+  const grouped = new Map();
+  for (const e of r.rows) {
+    const line = priced.byEntry[e.id];
+    if (!line || !(line.amount_cents > 0)) continue;
+    const customerId = priced.customers[e.ticket_id];
+    if (!customerId) { unassigned += 1; continue; }
+    custIds.add(customerId);
+    const key = `${e.ticket_id}|${line.contract_id || 0}|${line.rate_cents}`;
+    if (!grouped.has(key)) {
+      const t = tickets.get(e.ticket_id);
+      const when = line.hours_class === 'after_hours' ? ' (after hours)' : line.hours_class === 'weekend' ? ' (weekend)' : '';
+      const over = line.coverage === 'overage' || line.coverage === 'block_overage' ? ' - beyond prepaid block' : '';
+      grouped.set(key, {
+        customer_id: customerId, kind: 'time', minutes: 0, amount_cents: 0, rate_cents: line.rate_cents,
+        code: line.billing_type_code, entry_ids: [], sort_key: t.internal_ref || String(e.ticket_id),
+        description: `${ticketLabel(t, e.ticket_id)}${t.title || 'support'}${when}${over}`,
+      });
+    }
+    const g = grouped.get(key);
+    g.minutes += line.billable_minutes - line.covered_minutes;
+    g.amount_cents += line.amount_cents;
+    g.entry_ids.push(e.id);
+  }
+  items.push(...grouped.values());
+  // Ticket minimums anchored to an entry in this set.
+  for (const [ticketId, list] of Object.entries(priced.topUps || {})) {
+    const t = tickets.get(Number(ticketId));
+    for (const u of list) {
+      if (!entryIds.has(u.anchor_entry_id) || !(u.amount_cents > 0)) continue;
+      const customerId = priced.customers[ticketId];
+      if (!customerId) { unassigned += 1; continue; }
+      custIds.add(customerId);
+      items.push({
+        customer_id: customerId, kind: 'topup', minutes: u.billable_minutes - u.covered_minutes,
+        amount_cents: u.amount_cents, rate_cents: u.rate_cents, code: u.billing_type_code,
+        entry_ids: [u.anchor_entry_id], sort_key: t?.internal_ref || ticketId,
+        description: `${ticketLabel(t, ticketId)}ticket minimum (${settings.billing_ticket_minimum} min)`,
+      });
+    }
+  }
+  // Contract fees due in the range and not invoiced before.
+  const fees = await contractFeesBetween(start, end, tz);
+  const done = fees.length
+    ? new Set((await pool.query(
+      'SELECT contract_id, period FROM contract_fee_invoices WHERE contract_id = ANY($1::int[])',
+      [[...new Set(fees.map((f) => f.contract.id))]]
+    )).rows.map((x) => `${x.contract_id}|${x.period}`))
+    : new Set();
+  for (const f of fees) {
+    if (done.has(`${f.contract.id}|${f.period}`)) continue;
+    custIds.add(f.contract.company_id);
+    items.push({
+      customer_id: f.contract.company_id, kind: 'fee', amount_cents: f.amount_cents,
+      code: f.contract.external_code, sort_key: f.day,
+      fee: { contract_id: f.contract.id, period: f.period },
+      description: `${f.contract.name}: ${f.period === 'once' ? 'flat fee' : `monthly fee, ${f.period}`}`,
+    });
+  }
+
+  let names = {};
+  if (custIds.size) {
+    const cr = await pool.query('SELECT id, name, name_enc FROM companies WHERE id = ANY($1::int[])', [[...custIds]]);
+    await decryptRows('companies', cr.rows);
+    names = Object.fromEntries(cr.rows.map((c) => [c.id, c.name]));
+  }
+  for (const it of items) it.customer_name = names[it.customer_id];
+
+  const day = invoiceDate || rules.localDay(new Date(end.getTime() - 1), tz);
+  const built = xero.buildXeroInvoices(items, {
+    invoiceDate: day,
+    dueDays: settings.xero_due_days,
+    dateFormat: settings.xero_date_format,
+    prefix: settings.xero_invoice_prefix,
+    nextNumber: settings.xero_next_invoice_number,
+    accountCode: settings.xero_account_code,
+    taxType: settings.xero_tax_type,
+    codeAs: settings.xero_code_as,
+    currency: settings.billing_currency,
+  });
+  const cover = built.invoices.map((inv) => ({
+    number: inv.number,
+    entry_ids: [...new Set(inv.items.flatMap((it) => it.entry_ids || []))],
+    fees: inv.items.filter((it) => it.fee).map((it) => it.fee),
+  }));
+  const token = crypto.createHash('sha256').update(built.csv).digest('hex').slice(0, 32);
+  return {
+    csv: built.csv,
+    token,
+    invoice_date: day,
+    next_number: built.nextNumber,
+    currency: settings.billing_currency,
+    unassigned_entries: unassigned,
+    invoices: built.invoices.map((inv, i) => ({
+      number: inv.number, customer_id: inv.customer_id, customer_name: inv.customer_name,
+      lines: inv.lines, total_cents: inv.total_cents, entries: cover[i].entry_ids.length, fees: cover[i].fees.length,
+    })),
+    cover,
+  };
+}
+
+// After the CSV is imported into Xero: lock its time as invoiced (with
+// the invoice number), record its fees, and advance the next invoice
+// number. `token` must match the export the admin downloaded, so
+// nothing that changed in between gets marked.
+async function markXeroInvoiced(params, token) {
+  const x = await xeroInvoices(params);
+  if (!x.invoices.length) bad('Nothing to mark: no uninvoiced time or fees in that range');
+  if (!token || token !== x.token) {
+    throw httpError(409, 'Time or fees changed since you downloaded. Download the invoices again, re-import them, then mark.');
+  }
+  const client = await pool.connect();
+  let entries = 0;
+  let fees = 0;
+  try {
+    await client.query('BEGIN');
+    for (const inv of x.cover) {
+      if (inv.entry_ids.length) {
+        const u = await client.query(
+          `UPDATE time_entries SET invoiced_at = NOW(), invoice_ref = $2
+            WHERE id = ANY($1::int[]) AND invoiced_at IS NULL`,
+          [inv.entry_ids, inv.number]
+        );
+        entries += u.rowCount;
+      }
+      for (const f of inv.fees) {
+        const ins = await client.query(
+          `INSERT INTO contract_fee_invoices (contract_id, period, invoice_ref) VALUES ($1, $2, $3)
+           ON CONFLICT DO NOTHING`,
+          [f.contract_id, f.period, inv.number]
+        );
+        fees += ins.rowCount;
+      }
+    }
+    await client.query(
+      'UPDATE time_tracking_settings SET xero_next_invoice_number = GREATEST(xero_next_invoice_number, $1) WHERE id = 1',
+      [x.next_number]
+    );
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+  return { invoices: x.invoices.map((i) => i.number), entries, fees, next_number: x.next_number };
+}
+
+// Undo a mark (e.g. the Xero import failed): clear the invoiced flag on
+// time and forget fees carrying these invoice numbers. The next invoice
+// number is left alone.
+async function unmarkXeroInvoiced(numbers) {
+  const refs = [...new Set((numbers || []).map((n) => String(n).trim()).filter(Boolean))];
+  if (!refs.length) bad('Give the invoice numbers to undo');
+  const e = await pool.query(
+    'UPDATE time_entries SET invoiced_at = NULL, invoice_ref = NULL WHERE invoice_ref = ANY($1::text[]) RETURNING id',
+    [refs]
+  );
+  const f = await pool.query('DELETE FROM contract_fee_invoices WHERE invoice_ref = ANY($1::text[])', [refs]);
+  return { entries: e.rowCount, fees: f.rowCount };
+}
+
 // --- Ticket → customer -----------------------------------------------------
 
 // A ticket bills to tickets.billing_company_id when set, else to the one
@@ -876,6 +1078,9 @@ module.exports = {
   deleteBillingType,
   listContracts,
   contractFeesBetween,
+  xeroInvoices,
+  markXeroInvoiced,
+  unmarkXeroInvoiced,
   createContract,
   updateContract,
   deleteContract,
