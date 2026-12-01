@@ -97,3 +97,20 @@ describe('toApiInvoices', () => {
     expect(a.LineItems[0].TaxType).toBeUndefined();
   });
 });
+
+describe('product lines', () => {
+  it('bill quantity × customer unit price, after fees and before time', () => {
+    const items = [
+      { customer_id: 1, customer_name: 'Acme', kind: 'time', description: 'T-1', minutes: 60, rate_cents: 7500, amount_cents: 7500 },
+      { customer_id: 1, customer_name: 'Acme', kind: 'product', description: 'MDR: 25 seats, 2027-02', quantity: 25, unit_cents: 800, amount_cents: 20000, code: 'MDR' },
+      { customer_id: 1, customer_name: 'Acme', kind: 'fee', description: 'Care: monthly fee', amount_cents: 15000 },
+    ];
+    const out = buildXeroInvoices(items, opts);
+    const rows = parse(out.csv);
+    expect(rows.map((r) => r['*Description'])).toEqual(['Care: monthly fee', 'MDR: 25 seats, 2027-02', 'T-1']);
+    expect(rows[1]).toMatchObject({ '*Quantity': '25', '*UnitAmount': '8.00', InventoryItemCode: 'MDR' });
+    expect(out.invoices[0].total_cents).toBe(42500);
+    const [api] = xe.toApiInvoices(out, opts);
+    expect(api.LineItems[1]).toMatchObject({ Quantity: 25, UnitAmount: 8, ItemCode: 'MDR' });
+  });
+});

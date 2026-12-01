@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import toast from "react-hot-toast";
 import { api } from "../utils/api";
 import { behaviorLabel } from "./BillingAdmin";
+import { CustomerPrices, ContractProducts } from "./ProductsAdmin";
 
 // Customer company → Billing tab. A contract puts the customer on a bill
 // type (how their time is priced) and a rate card, for a term. The
@@ -144,6 +145,8 @@ export default function CompanyContracts({ company }) {
   const [contracts, setContracts] = useState(null);
   const [types, setTypes] = useState([]);
   const [cards, setCards] = useState([]);
+  const [products, setProducts] = useState([]);
+  const [currency, setCurrency] = useState("USD");
   const [editing, setEditing] = useState(null); // 'new' | contract id
 
   const load = () =>
@@ -152,6 +155,8 @@ export default function CompanyContracts({ company }) {
     load();
     api.get("/api/billing/types").then(setTypes).catch(() => {});
     api.get("/api/billing/rate-cards").then(setCards).catch(() => {});
+    api.get("/api/billing/products").then(setProducts).catch(() => {});
+    api.get("/api/time-tracking/settings").then((s) => setCurrency(s.billing_currency || "USD")).catch(() => {});
   }, [company.id]);
 
   async function save(body) {
@@ -247,6 +252,9 @@ export default function CompanyContracts({ company }) {
                 </div>
               )}
               {c.notes && <p className="text-xs text-fg-muted mt-1 whitespace-pre-wrap">{c.notes}</p>}
+              {(products.length > 0 || c.products?.length > 0) && (
+                <ContractProducts company={company} contract={c} products={products} currency={currency} onChanged={load} />
+              )}
             </li>
           ))}
         </ul>
@@ -256,6 +264,7 @@ export default function CompanyContracts({ company }) {
       ) : (
         <button onClick={() => setEditing("new")} className="btn btn-sm btn-secondary">+ New contract</button>
       )}
+      {products.length > 0 && <CustomerPrices company={company} products={products} currency={currency} onChanged={load} />}
     </div>
   );
 }
