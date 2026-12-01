@@ -36,6 +36,7 @@
 
 const { pool } = require('../db/pool');
 const ticketCustomFields = require('./ticketCustomFields');
+const { decryptRow } = require('./fields');
 
 const TAG_RE = /\{([a-z_]+)\.([a-z_0-9]+)\}/gi;
 // Custom-field tags use the field's slug, which can contain hyphens
@@ -93,7 +94,7 @@ async function loadConsumableContext(consumableId) {
   const r = await pool.query(
     `SELECT c.id, c.part_no, c.title, c.vendor_part_no, c.purchase_url,
             c.reorder_qty, c.current_stock, c.low_stock_threshold,
-            c.is_metered, co.name AS vendor_company_name
+            c.is_metered, co.name AS vendor_company_name, co.name_enc AS vendor_company_name_enc
        FROM consumables c
        LEFT JOIN companies co ON co.id = c.vendor_company_id
       WHERE c.id = $1`,
@@ -101,6 +102,8 @@ async function loadConsumableContext(consumableId) {
   );
   const row = r.rows[0];
   if (!row) return { consumable: {}, vendor: {} };
+  // Vendor company name is encrypted at rest when encryption is on.
+  await decryptRow('consumables', row, { aliases: { vendor_company_name: 'companies.name' } });
   return {
     consumable: {
       part_no: row.part_no || '',
@@ -127,7 +130,7 @@ async function buildContext({ ticketId, actorId, consumableId }) {
 
   if (ticketId) {
     const r = await pool.query(
-      `SELECT t.id, t.internal_ref, t.title, t.effective_priority, t.external_ticket_ref,
+      `SELECT t.id, t.internal_ref, t.title, t.title_enc, t.effective_priority, t.external_ticket_ref,
               sub.display_name AS submitter_name, sub.email AS submitter_email,
               asgn.display_name AS assignee_name, asgn.email AS assignee_email
          FROM tickets t
@@ -137,6 +140,7 @@ async function buildContext({ ticketId, actorId, consumableId }) {
       [ticketId]
     );
     const t = r.rows[0];
+    if (t) await decryptRow('tickets', t);
     if (t) {
       ctx.ticket.id = t.id;
       ctx.ticket.ref = t.internal_ref;

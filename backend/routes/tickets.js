@@ -15,14 +15,16 @@ const {
 const { getRestrictionDefaults, effectiveFlag } = require('../services/restrictions');
 const { resolveMentions } = require('../services/mentions');
 const sla = require('../services/sla');
+const { MANUAL_SOURCE_KEYS, isSource, TICKET_SOURCES } = require('../services/ticketSources');
 const assignmentPolicies = require('../services/assignmentPolicies');
 const { getMode, buildWritePatch, decryptRow, decryptRows } = require('../services/fields');
 const blindIndex = require('../services/blindIndex');
 const { logSupportRead } = require('../middleware/supportAccess');
 const { sendVendorEmail } = require('../services/vendorOutbound');
 const { auditLog, systemComment, isProjectHandler } = require('../services/ticketHelpers');
+const vendorSupport = require('../services/vendorSupport');
 const ticketCustomFields = require('../services/ticketCustomFields');
-const { getTicketScope, scopeClause } = require('../services/ticketVisibility');
+const { getTicketScope, scopeClause, canViewTicket } = require('../services/ticketVisibility');
 
 const router = express.Router();
 
@@ -124,6 +126,11 @@ router.get('/counts', requireAuth, async (req, res) => {
   }
 });
 
+// GET /api/tickets/sources — the ticket source list (key, label, manual).
+router.get('/sources', requireAuth, (req, res) => {
+  res.json(TICKET_SOURCES);
+});
+
 // GET /api/tickets
 router.get('/', requireAuth, async (req, res) => {
   try {
@@ -163,6 +170,14 @@ router.get('/', requireAuth, async (req, res) => {
       where.push(c.sql);
       params.push(...c.params);
       p += c.params.length;
+    }
+    // Source facet — ?source=phone or ?source=phone,sms (unknown keys ignored).
+    if (req.query.source) {
+      const sources = String(req.query.source).split(',').map((v) => v.trim()).filter(isSource);
+      if (sources.length) {
+        where.push(`t.source = ANY($${p++}::text[])`);
+        params.push(sources);
+      }
     }
     // "Followed" facet — tickets the caller follows.
     if (req.query.following === '1' || req.query.following === 'true') {
@@ -368,10 +383,27 @@ router.get('/', requireAuth, async (req, res) => {
 router.post('/', requireAuth, requireRole('Admin', 'Manager', 'Tech', 'Submitter'), async (req, res) => {
   try {
     const user = req.session.user;
-    const { project_id, title, description, impact = 2, urgency = 2, external_ticket_ref, assigned_to, contact_ids, submitted_by, form_id, custom_fields, follower_ids, exclude_follower_ids } = req.body;
+    const { project_id, title, description, impact = 2, urgency = 2, external_ticket_ref, assigned_to, contact_ids, submitted_by, form_id, custom_fields, follower_ids, exclude_follower_ids, source, due_at } = req.body;
 
     if (!project_id) return res.status(400).json({ error: 'project_id required' });
     if (!title) return res.status(400).json({ error: 'Title required' });
+
+    // Source + due date are agent-set. Submitters always file as 'web'
+    // with no due date; an agent logging a call / SMS / chat picks it.
+    const isAgentFiler = ['Admin', 'Manager', 'Tech'].includes(user.role);
+    let ticketSource = 'web';
+    if (isAgentFiler && source != null && source !== '') {
+      if (!MANUAL_SOURCE_KEYS.includes(source)) {
+        return res.status(400).json({ error: `source must be one of ${MANUAL_SOURCE_KEYS.join(', ')}` });
+      }
+      ticketSource = source;
+    }
+    let ticketDueAt = null;
+    if (isAgentFiler && due_at != null && due_at !== '') {
+      const d = new Date(due_at);
+      if (isNaN(d.getTime())) return res.status(400).json({ error: 'due_at must be a date/time' });
+      ticketDueAt = d.toISOString();
+    }
 
     // Verify project exists and is active
     const proj = await pool.query(
@@ -504,7 +536,7 @@ router.post('/', requireAuth, requireRole('Admin', 'Manager', 'Tech', 'Submitter
       const mode = await getMode(client);
       const baseCols = ['project_id', 'internal_ref', 'submitted_by', 'assigned_to',
         'impact', 'urgency', 'computed_priority', 'effective_priority', 'external_ticket_ref',
-        'title_blind_idx', 'form_id'];
+        'title_blind_idx', 'form_id', 'source', 'created_by', 'due_at'];
       const baseValues = [
         Number(project_id), internalRef, effectiveSubmitterId,
         effectiveAssignee || null,
@@ -512,6 +544,7 @@ router.post('/', requireAuth, requireRole('Admin', 'Manager', 'Tech', 'Submitter
         external_ticket_ref || null,
         mode === 'standard' ? blindIndex.buildIndex(title) : null,
         formId,
+        ticketSource, user.id, ticketDueAt,
       ];
       const cols = [...baseCols, ...sensitivePatch.cols];
       const values = [...baseValues, ...sensitivePatch.values];
@@ -682,6 +715,9 @@ router.post('/', requireAuth, requireRole('Admin', 'Manager', 'Tech', 'Submitter
     } catch (e) {
       console.error('recompute computed fields (ticket create) failed:', e.message);
     }
+    // Agent-only note with the vendor's support channels (after the form
+    // fields are in, since a vendor can match on one). Best-effort.
+    vendorSupport.autoPrompt(ticket.id);
 
     await decryptRow('tickets', ticket);
     res.status(201).json(ticket);
@@ -1371,6 +1407,29 @@ router.patch('/:id', requireAuth, async (req, res) => {
         await auditLog(client, { ticketId: ticket.id, userId: user.id, action: 'blocker_change', oldValue: oldBlocker, newValue: body.blocker_type || null });
       }
 
+      // Due date + source: handler-set. A due-date change re-applies the
+      // SLA due-date rule after the write (sla.applyDueDateRule).
+      let dueChanged = false;
+      if (isAdmin && body.due_at !== undefined) {
+        let next = null;
+        if (body.due_at !== null && body.due_at !== '') {
+          const d = new Date(body.due_at);
+          if (isNaN(d.getTime())) throw Object.assign(new Error('due_at must be a date/time'), { httpStatus: 400 });
+          next = d.toISOString();
+        }
+        const prev = ticket.due_at ? new Date(ticket.due_at).toISOString() : null;
+        if (prev !== next) {
+          updates.due_at = next;
+          dueChanged = true;
+          await auditLog(client, { ticketId: ticket.id, userId: user.id, action: 'due_date_change', oldValue: prev, newValue: next });
+        }
+      }
+      if (isAdmin && body.source !== undefined && body.source !== ticket.source) {
+        if (!isSource(body.source)) throw Object.assign(new Error('invalid source'), { httpStatus: 400 });
+        updates.source = body.source;
+        await auditLog(client, { ticketId: ticket.id, userId: user.id, action: 'source_change', oldValue: ticket.source, newValue: body.source });
+      }
+
       if (Object.keys(updates).length === 0) return ticket;
       updates.updated_at = new Date().toISOString();
 
@@ -1398,6 +1457,7 @@ router.patch('/:id', requireAuth, async (req, res) => {
         `UPDATE tickets SET ${setClauses} WHERE id = $${finalCols.length + 1}`,
         [...finalVals, ticket.id]
       );
+      if (dueChanged) await sla.applyDueDateRule(client, ticket.id);
 
       // Apply AI rewrite log if client passed one (description / title
       // was rewritten via the modal). Snapshot metadata onto the ticket
@@ -1495,6 +1555,13 @@ router.patch('/:id', requireAuth, async (req, res) => {
       updated.custom_fields = await ticketCustomFields.readValues(pool, ticket.id, { reveal });
     } catch (err) {
       console.error('ticket patch: custom_fields read failed:', err.message);
+    }
+
+    // A priority change can change which vendor support channels suit the
+    // ticket (e.g. phone at P2 and above): note the new ones. Awaited so a
+    // refetch of notes sees it; it never fails the update.
+    if (updated.effective_priority !== ticket.effective_priority) {
+      await vendorSupport.autoPrompt(ticket.id, { reason: 'priority' });
     }
 
     res.json(updated);
@@ -2316,6 +2383,112 @@ router.delete('/:id', requireAuth, requireRole('Admin'), async (req, res) => {
     res.json({ ok: true });
   } catch (err) {
     console.error(err);
+    res.status(500).json({ error: 'Database error' });
+  }
+});
+
+// GET /api/tickets/:id/people — who to call about this ticket (#153):
+// the requester and the contacts attached to it, with the phone numbers
+// on file. Ticket handlers (Admin / Manager / Tech) who can see the
+// ticket only. Per person: direct (DID), mobile, and the main line of
+// their location with their extension when the location uses extensions.
+
+// The main line a person's extension is dialled on: their site's own
+// number when the site uses extensions, else the site it routes
+// extensions through (locations.extension_location_id), else none — the
+// extension is then internal use only. `row` carries the site (l.*) and
+// routing site (xl_*) columns. site_phone is the site's own number, kept
+// so older contacts whose stored phone is that number aren't offered
+// twice.
+function extensionLine(row, ext) {
+  let phone = null;
+  let via = null;
+  if (row.use_extensions && row.location_phone) {
+    phone = row.location_phone;
+  } else if (row.xl_phone && row.xl_use_extensions && !row.xl_archived) {
+    phone = row.xl_phone;
+    via = row.xl_name || null;
+  }
+  return {
+    location_phone: phone,
+    ext_via: via,
+    ext_internal_only: !!(ext && !phone),
+    site_phone: row.location_phone || null,
+  };
+}
+
+router.get('/:id/people', requireAuth, requireRole('Admin', 'Manager', 'Tech'), async (req, res) => {
+  try {
+    const ticketId = Number(req.params.id);
+    const t = await pool.query('SELECT id, project_id, submitted_by FROM tickets WHERE id = $1', [ticketId]);
+    if (!t.rows[0] || !(await canViewTicket(req.session.user, t.rows[0]))) {
+      return res.status(404).json({ error: 'Ticket not found' });
+    }
+    const people = [];
+
+    if (t.rows[0].submitted_by) {
+      // Requester: their earliest company membership supplies title + site.
+      const r = await pool.query(
+        `SELECT u.id, u.display_name, u.email, u.role,
+                u.phone_direct, u.phone_direct_enc, u.phone_extension, u.phone_mobile, u.phone_mobile_enc,
+                m.role_label, m.company_id, c.kind AS company_kind, c.name AS company_name, c.name_enc AS company_name_enc,
+                l.name AS location_name, l.phone AS location_phone, l.use_extensions,
+                xl.name AS xl_name, xl.phone AS xl_phone, xl.use_extensions AS xl_use_extensions, xl.is_archived AS xl_archived
+           FROM users u
+           LEFT JOIN LATERAL (
+             SELECT cm.* FROM company_members cm WHERE cm.user_id = u.id
+              ORDER BY cm.added_at, cm.company_id LIMIT 1
+           ) m ON TRUE
+           LEFT JOIN companies c ON c.id = m.company_id
+           LEFT JOIN locations l ON l.id = m.location_id
+           LEFT JOIN locations xl ON xl.id = l.extension_location_id
+          WHERE u.id = $1`,
+        [t.rows[0].submitted_by]
+      );
+      await decryptRows('users', r.rows, { aliases: { company_name: 'companies.name' } });
+      const u = r.rows[0];
+      if (u) {
+        people.push({
+          kind: 'requester', id: u.id, name: u.display_name || u.email, email: u.email,
+          // Internal users (members of an internal company) can be reached
+          // on their extension alone in apps that dial internal extensions.
+          internal: u.company_kind === 'internal',
+          title: u.role_label || null, company_name: u.company_name || null,
+          location_name: u.location_name || null, ...extensionLine(u, u.phone_extension),
+          use_extensions: !!u.use_extensions, extension: u.phone_extension || null,
+          direct: u.phone_direct || null, mobile: u.phone_mobile || null,
+        });
+      }
+    }
+
+    const cs = await pool.query(
+      `SELECT ct.id, ct.name, ct.name_enc, ct.email, ct.email_enc, ct.phone, ct.phone_enc,
+              ct.mobile, ct.mobile_enc, ct.extension, ct.role_title,
+              co.name AS company_name, co.name_enc AS company_name_enc,
+              l.name AS location_name, l.phone AS location_phone, l.use_extensions,
+              xl.name AS xl_name, xl.phone AS xl_phone, xl.use_extensions AS xl_use_extensions, xl.is_archived AS xl_archived
+         FROM ticket_contacts tc
+         JOIN contacts ct ON ct.id = tc.contact_id
+         JOIN companies co ON co.id = ct.company_id
+         LEFT JOIN locations l ON l.id = ct.location_id
+         LEFT JOIN locations xl ON xl.id = l.extension_location_id
+        WHERE tc.ticket_id = $1
+        ORDER BY tc.added_at ASC`,
+      [ticketId]
+    );
+    await decryptRows('contacts', cs.rows, { aliases: { company_name: 'companies.name' } });
+    for (const c of cs.rows) {
+      people.push({
+        kind: 'contact', id: c.id, name: c.name || c.email, email: c.email, internal: false,
+        title: c.role_title || null, company_name: c.company_name || null,
+        location_name: c.location_name || null, ...extensionLine(c, c.extension),
+        use_extensions: !!c.use_extensions, extension: c.extension || null,
+        direct: c.phone || null, mobile: c.mobile || null,
+      });
+    }
+    res.json({ people });
+  } catch (err) {
+    console.error('ticket people error:', err);
     res.status(500).json({ error: 'Database error' });
   }
 });

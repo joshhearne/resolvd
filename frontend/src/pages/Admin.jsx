@@ -16,6 +16,7 @@ const NAV_GROUPS = [
     items: [
       { to: "/admin/users", label: "Users", manager: true, keywords: ["roles", "submitter", "tech", "manager", "admin role", "active inactive"] },
       { to: "/admin/companies", label: "Companies", manager: true, keywords: ["vendors", "contacts", "domain"] },
+      { to: "/admin/import", label: "Import", manager: true, keywords: ["csv", "upload", "bulk", "locations", "users", "export", "spreadsheet"] },
       { to: "/admin/support", label: "Support access", keywords: ["impersonate", "anthropic"] },
     ],
   },
@@ -47,6 +48,7 @@ const NAV_GROUPS = [
       { to: "/admin/email-backends", label: "Email backends", keywords: ["smtp", "graph", "oauth", "gmail", "m365", "office 365"] },
       { to: "/admin/email-templates", label: "Email templates", keywords: ["notification body", "subject", "render"] },
       { to: "/admin/label-printer", label: "Label printer", keywords: ["consumables", "barcode", "print"] },
+      { to: "/admin/calling-apps", label: "Calling apps", keywords: ["click to call", "voip", "webex", "teams", "zoom", "phone", "dial"] },
     ],
   },
   {

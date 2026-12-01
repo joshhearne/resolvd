@@ -382,7 +382,7 @@ async function promoteAlertToTicket(client, source, alertRow, rule, actingUserId
     'project_id', 'internal_ref', 'submitted_by', 'assigned_to',
     'impact', 'urgency', 'computed_priority', 'effective_priority',
     'external_ref', 'external_source', 'external_alert_source_id',
-    'external_ticket_ref', 'title_blind_idx',
+    'external_ticket_ref', 'title_blind_idx', 'source',
   ];
   const baseVals = [
     projectId, internalRef, resolvedUserId, assignedTo,
@@ -390,6 +390,7 @@ async function promoteAlertToTicket(client, source, alertRow, rule, actingUserId
     alertRow.external_ref, source.preset, source.id,
     event.vendor_ref || alertRow.vendor_ref || null,
     mode === 'standard' ? blindIndex.buildIndex(alertRow.title || '') : null,
+    'alert',
   ];
   const cols = [...baseCols, ...sensitivePatch.cols];
   const vals = [...baseVals, ...sensitivePatch.values];
@@ -667,6 +668,8 @@ async function promoteAlertToTicket(client, source, alertRow, rule, actingUserId
     ).then(async (r) => {
       const ticket = r.rows[0];
       if (!ticket) return;
+      // Agent-only note with the vendor's support channels, if any match.
+      require('./vendorSupport').autoPrompt(ticket.id);
       // Notify the auto-assignee directly — fanoutNewTicket excludes the
       // assignee on the assumption an assignment fanout covers them, so
       // promotion has to fire it itself.

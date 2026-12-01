@@ -45,6 +45,11 @@ import PrintExport from "./pages/PrintExport";
 import Projects from "./pages/Projects";
 import ProjectDetail from "./pages/ProjectDetail";
 import Inventory from "./pages/Inventory";
+import SoftwareInventory from "./pages/SoftwareInventory";
+import SoftwareLicenses from "./pages/SoftwareLicenses";
+import CalendarPage from "./pages/CalendarPage";
+import AdminCallingApps from "./pages/AdminCallingApps";
+import AdminImport from "./pages/AdminImport";
 import Consumables from "./pages/Consumables";
 import Alerts from "./pages/Alerts";
 import AlertDetail from "./pages/AlertDetail";
@@ -139,6 +144,7 @@ function AppRoutes() {
         <Route path="dashboard" element={<Dashboard />} />
         <Route path="tickets" element={<TicketList />} />
         <Route path="tasks" element={<Tasks />} />
+        <Route path="calendar" element={<CalendarPage />} />
         <Route path="time" element={<Time />} />
         <Route
           path="tickets/new"
@@ -207,6 +213,22 @@ function AppRoutes() {
           }
         />
         <Route
+          path="inventory/licenses"
+          element={
+            <ProtectedRoute handlerOnly>
+              <SoftwareLicenses />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="inventory/software"
+          element={
+            <ProtectedRoute handlerOnly>
+              <SoftwareInventory />
+            </ProtectedRoute>
+          }
+        />
+        <Route
           path="inventory/:id"
           element={
             <ProtectedRoute handlerOnly>
@@ -260,6 +282,7 @@ function AppRoutes() {
           <Route path="branding" element={<AdminBranding />} />
           <Route path="export" element={<AdminExport />} />
           <Route path="companies" element={<AdminCompanies />} />
+          <Route path="import" element={<AdminImport />} />
           <Route path="email-templates" element={<AdminEmailTemplates />} />
           <Route path="inbound" element={<AdminInbound />} />
           <Route path="support" element={<AdminSupport />} />
@@ -271,6 +294,7 @@ function AppRoutes() {
           <Route path="alert-sources" element={<AdminAlertSources />} />
           <Route path="integrations" element={<AdminAlertSources />} />
           <Route path="software-aliases" element={<AdminSoftwareAliases />} />
+          <Route path="calling-apps" element={<AdminCallingApps />} />
           <Route path="system-health" element={<AdminSystemHealth />} />
           <Route path="canned-responses" element={<AdminCannedResponses />} />
           <Route path="label-printer" element={<AdminLabelPrinter />} />

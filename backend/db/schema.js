@@ -229,6 +229,17 @@ async function initSchema() {
     // Custom favicon doubles as the PWA / iOS home-screen icon. Stored as
     // a filename in UPLOADS_DIR; served at /api/branding/favicon.
     await client.query(`ALTER TABLE branding ADD COLUMN IF NOT EXISTS favicon_filename TEXT`);
+    // Per-mode branding. primary_color (with accent_override_enabled) is the
+    // light-mode accent; the dark-mode accent and both text-on-accent colors
+    // are optional (NULL = derived from the other mode / auto black-or-white).
+    await client.query(`ALTER TABLE branding ADD COLUMN IF NOT EXISTS accent_dark TEXT`);
+    await client.query(`ALTER TABLE branding ADD COLUMN IF NOT EXISTS accent_fg_light TEXT`);
+    await client.query(`ALTER TABLE branding ADD COLUMN IF NOT EXISTS accent_fg_dark TEXT`);
+    await client.query(`ALTER TABLE branding ADD COLUMN IF NOT EXISTS logo_dark_filename TEXT`);
+    await client.query(`ALTER TABLE branding ADD COLUMN IF NOT EXISTS favicon_dark_filename TEXT`);
+    // Custom footer credit shown alongside (or instead of) "Powered by".
+    await client.query(`ALTER TABLE branding ADD COLUMN IF NOT EXISTS footer_name TEXT`);
+    await client.query(`ALTER TABLE branding ADD COLUMN IF NOT EXISTS footer_url TEXT`);
     // Localization controls (admin-set, applies org-wide). UI uses these
     // to render dates/times; reports always use ISO regardless of style.
     await client.query(`ALTER TABLE branding ADD COLUMN IF NOT EXISTS date_style TEXT NOT NULL DEFAULT 'iso' CHECK (date_style IN ('iso','us','eu'))`);
@@ -688,6 +699,11 @@ async function initSchema() {
     await client.query(`CREATE INDEX IF NOT EXISTS idx_locations_company ON locations(company_id)`);
     await client.query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_locations_one_primary
       ON locations(company_id) WHERE is_primary = TRUE AND is_archived = FALSE`);
+    // A site whose own number can't take extensions (use_extensions off)
+    // can name another site of the same company whose main line reaches
+    // the same extensions (e.g. a shared phone system answered at
+    // Corporate). NULL = extensions at this site are internal use only.
+    await client.query(`ALTER TABLE locations ADD COLUMN IF NOT EXISTS extension_location_id INTEGER REFERENCES locations(id) ON DELETE SET NULL`);
 
     // Internal/customer companies can attribute Resolvd users to themselves.
     // role kept as a free-text label for now; bare list w/ optional location.
@@ -721,6 +737,130 @@ async function initSchema() {
     await client.query(`ALTER TABLE contacts ADD COLUMN IF NOT EXISTS location_id INTEGER REFERENCES locations(id) ON DELETE SET NULL`);
     await client.query(`ALTER TABLE contacts ADD COLUMN IF NOT EXISTS extension TEXT`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_contacts_location ON contacts(location_id)`);
+
+    // Phone numbers for click-to-call (#153). A person's direct line (DID)
+    // and mobile are sensitive (encrypted via services/fields.js when
+    // encryption is on); the extension goes with their location's main
+    // line (locations.phone). Contacts already had phone (= direct line)
+    // and extension; they gain a mobile.
+    await client.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_direct TEXT`);
+    await client.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_direct_enc BYTEA`);
+    await client.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_extension TEXT`);
+    await client.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_mobile TEXT`);
+    await client.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_mobile_enc BYTEA`);
+    await client.query(`ALTER TABLE contacts ADD COLUMN IF NOT EXISTS mobile TEXT`);
+    await client.query(`ALTER TABLE contacts ADD COLUMN IF NOT EXISTS mobile_enc BYTEA`);
+
+    // Calling apps for click-to-call. url_template builds the link for a
+    // number ({number} = +E.164 where known, {digits} = without '+'; a
+    // template with neither is a prefix and the number is appended).
+    // ext_template, when set, also dials an extension ({ext}); apps
+    // without one dial the main line and show the extension. key is set
+    // for the built-ins (seeded once, editable, can't be deleted).
+    // ext_direct: the app can dial an internal extension on its own (a
+    // Webex Calling / PBX extension), offered for internal users.
+    // Exactly one row is the org default; users pick their own under
+    // Account → Preferences (preferences.calling_app = id).
+    // Vendor support channels: how to lodge a ticket with a vendor's own
+    // helpdesk (a role mailbox, a portal, a phone line with call-tree
+    // notes). Kept apart from contacts on purpose: contacts receive
+    // Resolvd's outbound mail and their replies thread back in, which is
+    // why role mailboxes (support@) are refused there. A channel email is
+    // only ever sent to when an agent presses Forward.
+    // min/max_priority pick which channels are recommended for a ticket
+    // (e.g. phone for P1-P2, email or portal for P3-P5). notes may hold
+    // account numbers, so they encrypt like other free text.
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS vendor_support_channels (
+        id SERIAL PRIMARY KEY,
+        company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('email', 'portal', 'phone')),
+        label TEXT,
+        value TEXT NOT NULL,
+        notes TEXT,
+        notes_enc BYTEA,
+        min_priority INTEGER NOT NULL DEFAULT 1 CHECK (min_priority BETWEEN 1 AND 5),
+        max_priority INTEGER NOT NULL DEFAULT 5 CHECK (max_priority BETWEEN 1 AND 5),
+        enabled BOOLEAN NOT NULL DEFAULT TRUE,
+        sort_order INTEGER NOT NULL DEFAULT 100,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_vendor_support_channels_company ON vendor_support_channels(company_id)`);
+    // Per vendor: whether a matching new ticket gets an agent-only note
+    // with the recommended channels, and the conditions that narrow which
+    // tickets match (all set conditions must hold; none = every ticket in
+    // the vendor's projects). match_regex runs case-insensitively over
+    // title + description; match_field_slug / match_field_values compare a
+    // ticket form field.
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS vendor_support_settings (
+        company_id INTEGER PRIMARY KEY REFERENCES companies(id) ON DELETE CASCADE,
+        auto_note BOOLEAN NOT NULL DEFAULT TRUE,
+        match_regex TEXT,
+        match_field_slug TEXT,
+        match_field_values TEXT[],
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+    // The channels last suggested on a ticket per vendor, so a priority
+    // change only adds a note when the recommendation actually changes.
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS ticket_vendor_prompts (
+        ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+        company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+        channel_ids INTEGER[] NOT NULL DEFAULT '{}',
+        priority INTEGER,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (ticket_id, company_id)
+      )
+    `);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS calling_apps (
+        id SERIAL PRIMARY KEY,
+        key TEXT UNIQUE,
+        name TEXT NOT NULL,
+        url_template TEXT NOT NULL,
+        ext_template TEXT,
+        notes TEXT,
+        enabled BOOLEAN NOT NULL DEFAULT TRUE,
+        is_default BOOLEAN NOT NULL DEFAULT FALSE,
+        ext_direct BOOLEAN NOT NULL DEFAULT FALSE,
+        sort_order INTEGER NOT NULL DEFAULT 100,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+    await client.query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_calling_apps_one_default ON calling_apps(is_default) WHERE is_default`);
+    await client.query(`
+      INSERT INTO calling_apps (key, name, url_template, ext_template, notes, enabled, is_default, ext_direct, sort_order) VALUES
+        ('phone', 'Phone app', 'tel:{number}', 'tel:{number},{ext}', 'The device''s default calling app. Dials extensions after a pause.', TRUE, TRUE, FALSE, 0),
+        ('webex', 'Webex', 'webextel://{number}', NULL, 'Webex Calling. Check on your devices; edit the link if your Webex setup uses a different one.', FALSE, FALSE, TRUE, 10),
+        ('teams', 'Microsoft Teams', 'https://teams.microsoft.com/l/call/0/0?users=4:{number}', NULL, 'Teams Calling dials direct numbers (DIDs), not extensions. Outside numbers need a Teams Phone licence.', FALSE, FALSE, FALSE, 20),
+        ('zoom', 'Zoom Phone', 'zoomphonecall://{number}', NULL, NULL, FALSE, FALSE, FALSE, 30),
+        ('ringcentral', 'RingCentral', 'rcmobile://call?number={number}', NULL, NULL, FALSE, FALSE, FALSE, 40),
+        ('dialpad', 'Dialpad', 'dialpad://{number}', NULL, 'Check on your devices; edit the link if needed.', FALSE, FALSE, FALSE, 50)
+      ON CONFLICT (key) DO NOTHING
+    `);
+    // Store pages for the "didn't open?" nudge on the ticket Contacts tab:
+    // when an app link does nothing (app not installed), the button offers
+    // the store page for the viewer's platform. https only; admin-editable.
+    await client.query(`ALTER TABLE calling_apps ADD COLUMN IF NOT EXISTS ios_install_url TEXT`);
+    await client.query(`ALTER TABLE calling_apps ADD COLUMN IF NOT EXISTS android_install_url TEXT`);
+    await client.query(`
+      UPDATE calling_apps c SET
+        ios_install_url = COALESCE(c.ios_install_url, v.ios),
+        android_install_url = COALESCE(c.android_install_url, v.android)
+      FROM (VALUES
+        ('webex', 'https://apps.apple.com/app/id833967564', 'https://play.google.com/store/apps/details?id=com.cisco.wx2.android'),
+        ('teams', 'https://apps.apple.com/app/id1113153706', 'https://play.google.com/store/apps/details?id=com.microsoft.teams'),
+        ('zoom', 'https://apps.apple.com/app/id546505307', 'https://play.google.com/store/apps/details?id=us.zoom.videomeetings'),
+        ('ringcentral', 'https://apps.apple.com/app/id715886894', 'https://play.google.com/store/apps/details?id=com.glip.mobile')
+      ) AS v(key, ios, android)
+      WHERE c.key = v.key AND (c.ios_install_url IS NULL OR c.android_install_url IS NULL)
+    `);
 
     // Admin-controlled feature flags for which company modes are active.
     // Internal stays on by default since users always live somewhere.
@@ -1501,6 +1641,57 @@ async function initSchema() {
     await client.query(`ALTER TABLE asset_software ADD COLUMN IF NOT EXISTS canonical_name TEXT`);
     await client.query(`ALTER TABLE asset_software ADD COLUMN IF NOT EXISTS canonical_vendor TEXT`);
     await client.query(`ALTER TABLE asset_software ADD COLUMN IF NOT EXISTS last_alias_id INTEGER REFERENCES software_aliases(id) ON DELETE SET NULL`);
+
+    // Software license management (manual). One row per license / contract.
+    // software_key links it to a title in the software inventory
+    // (LOWER(COALESCE(canonical_name, name)) on asset_software) so seats in
+    // use can be counted from installs; NULL = not tied to discovered
+    // software. company_id scopes it to one customer (installs counted on
+    // that company's assets only); NULL = whole organisation. seats NULL =
+    // unlimited / site licence. license_key and notes are sensitive
+    // (encrypted via services/fields.js when encryption is on).
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS software_licenses (
+        id SERIAL PRIMARY KEY,
+        name TEXT NOT NULL,
+        software_key TEXT,
+        vendor TEXT,
+        license_type TEXT NOT NULL DEFAULT 'subscription'
+          CHECK (license_type IN ('subscription','perpetual','per_device','per_user','site','other')),
+        seats INTEGER CHECK (seats IS NULL OR seats >= 0),
+        company_id INTEGER REFERENCES companies(id) ON DELETE SET NULL,
+        license_key TEXT,
+        license_key_enc BYTEA,
+        purchase_date DATE,
+        renewal_date DATE,
+        auto_renew BOOLEAN NOT NULL DEFAULT FALSE,
+        cost NUMERIC(12,2) CHECK (cost IS NULL OR cost >= 0),
+        cost_period TEXT CHECK (cost_period IS NULL OR cost_period IN ('one_time','monthly','yearly')),
+        reference TEXT,
+        notes TEXT,
+        notes_enc BYTEA,
+        archived BOOLEAN NOT NULL DEFAULT FALSE,
+        created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_software_licenses_key ON software_licenses(software_key) WHERE software_key IS NOT NULL`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_software_licenses_renewal ON software_licenses(renewal_date) WHERE NOT archived`);
+
+    // License renewal reminders already sent (services/licenseReminders.js).
+    // Keyed by the renewal date as well, so moving the date forward a term
+    // starts a fresh cycle of reminders.
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS software_license_reminders (
+        license_id INTEGER NOT NULL REFERENCES software_licenses(id) ON DELETE CASCADE,
+        renewal_date DATE NOT NULL,
+        stage TEXT NOT NULL CHECK (stage IN ('d30','d7','lapsed')),
+        sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (license_id, renewal_date, stage)
+      )
+    `);
+    await client.query(`INSERT INTO system_jobs (name) VALUES ('license_renewal_reminders') ON CONFLICT DO NOTHING`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_asset_software_canonical ON asset_software(LOWER(canonical_name)) WHERE canonical_name IS NOT NULL`);
     // One-time backfill from raw_data for existing Action1 rows. Cheap
     // — single UPDATE, only touches rows where the columns are still
@@ -3298,6 +3489,50 @@ Thanks,
     `);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_ticket_schedule_runs_schedule
       ON ticket_schedule_runs(schedule_id, fired_at DESC)`);
+
+    // Ticket source, creator and due date.
+    //  - source: where the ticket came from (services/ticketSources.js).
+    //    Backfilled once from what older rows already record.
+    //  - created_by: who actually created it (submitted_by is who it's
+    //    filed for, which Admins/Managers may set to someone else). NULL
+    //    for system-created tickets (email, alerts, schedules).
+    //  - due_at: an optional hand-set due date. With the SLA setting
+    //    drop_resolve_when_due_date on, it replaces the resolve SLA.
+    await client.query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS created_by INTEGER REFERENCES users(id) ON DELETE SET NULL`);
+    await client.query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS due_at TIMESTAMPTZ`);
+    const hadSource = await client.query(
+      `SELECT 1 FROM information_schema.columns WHERE table_name = 'tickets' AND column_name = 'source'`
+    );
+    await client.query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'web'
+      CHECK (source IN ('web','email','email_forwarded','phone','sms','teams','scheduled','api','alert'))`);
+    if (!hadSource.rows.length) {
+      await client.query(`UPDATE tickets SET source = 'alert'
+        WHERE external_alert_source_id IS NOT NULL OR external_source IS NOT NULL`);
+      await client.query(`UPDATE tickets SET source = 'email'
+        WHERE source = 'web' AND source_inbound_email_id IS NOT NULL`);
+      await client.query(`UPDATE tickets t SET source = 'scheduled'
+        WHERE t.source = 'web' AND EXISTS (SELECT 1 FROM ticket_schedule_runs r WHERE r.ticket_id = t.id)`);
+    }
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_tickets_source ON tickets(source)`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_tickets_due_at ON tickets(due_at) WHERE due_at IS NOT NULL`);
+
+    // Org-wide SLA rules (single row).
+    //  - drop_resolve_when_due_date: a ticket with a due date has no
+    //    resolve SLA; the due date is the target instead.
+    //  - drop_response_self_assigned: when an agent creates a ticket and
+    //    assigns it to themselves, there's no response SLA (they already
+    //    responded, e.g. on the phone). self_assigned_sources limits it to
+    //    those sources; empty = any source.
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS sla_settings (
+        id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+        drop_resolve_when_due_date BOOLEAN NOT NULL DEFAULT FALSE,
+        drop_response_self_assigned BOOLEAN NOT NULL DEFAULT FALSE,
+        self_assigned_sources TEXT[] NOT NULL DEFAULT '{}',
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+    await client.query(`INSERT INTO sla_settings (id) VALUES (1) ON CONFLICT DO NOTHING`);
     await client.query(`INSERT INTO system_jobs (name) VALUES ('ticket_schedule_tick') ON CONFLICT DO NOTHING`);
 
     // ── Personal tasks ────────────────────────────────────────────────

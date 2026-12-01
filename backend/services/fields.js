@@ -61,6 +61,14 @@ const FIELD_MAP = {
     new_value: 'new_value_enc',
     note: 'note_enc',
   },
+  users: {
+    phone_direct: 'phone_direct_enc',
+    phone_mobile: 'phone_mobile_enc',
+  },
+  software_licenses: {
+    license_key: 'license_key_enc',
+    notes: 'notes_enc',
+  },
   attachments: {
     original_name: 'original_name_enc',
   },
@@ -72,6 +80,7 @@ const FIELD_MAP = {
     name: 'name_enc',
     email: 'email_enc',
     phone: 'phone_enc',
+    mobile: 'mobile_enc',
     notes: 'notes_enc',
   },
   inbound_email_queue: {
@@ -93,6 +102,9 @@ const FIELD_MAP = {
   tasks: {
     title: 'title_enc',
     body: 'body_enc',
+  },
+  vendor_support_channels: {
+    notes: 'notes_enc',
   },
 };
 
@@ -137,8 +149,10 @@ async function buildWritePatch(client, table, plainObj) {
 // caller passes an alias map for those.
 async function decryptRow(table, row, opts = {}) {
   if (!row) return row;
-  const map = FIELD_MAP[table];
-  if (!map) return row;
+  // A table with no sensitive columns of its own (assets, consumables…)
+  // can still carry aliased ones from a join, so only the own-column pass
+  // is skipped when there's no map; aliases below always run.
+  const map = FIELD_MAP[table] || {};
 
   for (const [plainCol, encCol] of Object.entries(map)) {
     if (row[encCol]) {
@@ -170,6 +184,8 @@ async function decryptRow(table, row, opts = {}) {
           console.error(`decryptRow alias: failed ${alias}:`, err.message);
           row[alias] = null;
         }
+        delete row[encAlias];
+      } else if (encAlias in row) {
         delete row[encAlias];
       }
     }

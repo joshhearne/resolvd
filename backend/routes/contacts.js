@@ -12,6 +12,9 @@ const { checkContactEmail } = require('../services/genericMailbox');
 
 const router = express.Router();
 
+// Case-insensitive name order, empty names last.
+const byName = (a, b) => (a ? (b ? a.localeCompare(b, undefined, { sensitivity: 'base' }) : -1) : (b ? 1 : 0));
+
 // GET /api/companies/:companyId/contacts
 router.get('/companies/:companyId/contacts', requireAuth, async (req, res) => {
   try {
@@ -36,7 +39,7 @@ router.post('/companies/:companyId/contacts',
       const company = await pool.query(`SELECT id FROM companies WHERE id = $1`, [req.params.companyId]);
       if (!company.rows[0]) return res.status(404).json({ error: 'Company not found' });
 
-      const { name, email, phone, role_title, notes, location_id, extension } = req.body || {};
+      const { name, email, phone, mobile, role_title, notes, location_id, extension } = req.body || {};
       if (!email) return res.status(400).json({ error: 'email required' });
       const check = await checkContactEmail(email);
       if (!check.ok) return res.status(400).json({ error: check.message, code: check.code });
@@ -59,6 +62,7 @@ router.post('/companies/:companyId/contacts',
         name: (name || '').trim() || null,
         email: normalizedEmail,
         phone: phone || null,
+        mobile: mobile || null,
         notes: notes || null,
       });
       const cols = ['company_id', 'email_blind_idx', 'role_title', 'location_id', 'extension', 'created_by_user_id', ...patch.cols];
@@ -111,6 +115,7 @@ router.patch('/contacts/:id', requireAuth, requireRole('Admin', 'Manager'), asyn
 
     if (body.name !== undefined) sensitiveObj.name = (body.name || '').trim() || null;
     if (body.phone !== undefined) sensitiveObj.phone = body.phone || null;
+    if (body.mobile !== undefined) sensitiveObj.mobile = (body.mobile || '').toString().trim() || null;
     if (body.notes !== undefined) sensitiveObj.notes = body.notes || null;
     if (body.role_title !== undefined) passthrough.role_title = body.role_title || null;
     if (body.is_active !== undefined) passthrough.is_active = !!body.is_active;
@@ -183,6 +188,9 @@ router.get('/projects/:projectId/contacts', requireAuth, async (req, res) => {
        ORDER BY co.name, c.name
     `, [req.params.projectId]);
     await decryptRows('contacts', result.rows, { aliases: { company_name: 'companies.name' } });
+    // Re-sort after decrypting: with encryption on, the plaintext columns
+    // the SQL ORDER BY sees are NULL, so the database can't order by name.
+    result.rows.sort((a, b) => byName(a.company_name, b.company_name) || byName(a.name, b.name));
     res.json(result.rows);
   } catch (err) {
     console.error(err);
@@ -196,14 +204,14 @@ router.get('/contacts-lookup', requireAuth, requireRole('Admin', 'Manager'), asy
     if (!email) return res.status(400).json({ error: 'email required' });
     const blind = hashWhole(email);
     const result = await pool.query(
-      `SELECT c.*, co.name AS company_name, co.id AS company_id
+      `SELECT c.*, co.name AS company_name, co.name_enc AS company_name_enc, co.id AS company_id
          FROM contacts c
          JOIN companies co ON co.id = c.company_id
         WHERE c.email_blind_idx = $1 AND c.is_active = TRUE
         LIMIT 5`,
       [blind]
     );
-    await decryptRows('contacts', result.rows);
+    await decryptRows('contacts', result.rows, { aliases: { company_name: 'companies.name' } });
     res.json(result.rows);
   } catch (err) {
     console.error(err);
