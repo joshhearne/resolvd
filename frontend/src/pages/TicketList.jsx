@@ -325,7 +325,14 @@ export default function TicketList() {
       const okN = res.updated?.length || 0;
       const skipN = res.skipped?.length || 0;
       if (okN) toast.success(`Updated ${okN} ticket${okN === 1 ? "" : "s"}`);
-      if (skipN) toast.error(`Skipped ${skipN} (${res.skipped[0]?.reason || "error"})`);
+      if (skipN) {
+        const why = {
+          status_off_for_project: "that status is turned off in its project",
+          blocked_by_dependency: "waiting on a blocking ticket",
+          follow_up_pending: "a follow-up reminder is pending",
+        }[res.skipped[0]?.reason] || res.skipped[0]?.reason || "error";
+        toast.error(`Skipped ${skipN} (${why})`);
+      }
       exitBulkMode();
       fetchTickets();
     } catch (e) {

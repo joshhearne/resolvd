@@ -296,6 +296,8 @@ async function initSchema() {
     // Default unit for time needed: per project (NULL = org default), and
     // org-wide on time_tracking_settings (added with that table below).
     await client.query(`ALTER TABLE projects ADD COLUMN IF NOT EXISTS estimate_default_unit TEXT`);
+    // Statuses this project doesn't use (status ids; see services/projectStatuses.js).
+    await client.query(`ALTER TABLE projects ADD COLUMN IF NOT EXISTS disabled_status_ids INTEGER[] NOT NULL DEFAULT '{}'`);
     await client.query(`DO $$ BEGIN
       ALTER TABLE projects ADD CONSTRAINT projects_estimate_default_unit_check CHECK (estimate_default_unit IN ('minutes','hours','days'));
     EXCEPTION WHEN duplicate_object THEN NULL; END $$`);
