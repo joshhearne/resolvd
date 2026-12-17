@@ -8,6 +8,7 @@
 
 const express = require('express');
 const { pool } = require('../db/pool');
+const { boardProjectIds } = require('../services/ticketVisibility');
 const { requireAuth, requireRole } = require('../middleware/auth');
 const { decryptRows } = require('../services/fields');
 const holidays = require('../services/holidays');
@@ -556,13 +557,11 @@ router.delete('/policies/:id', requireAuth, requireRole('Admin'), async (req, re
 // Returns array of project IDs the user can access, or null if
 // Admin/Manager (which means "all projects"). Mirrors the helper in
 // routes/tickets.js — kept inline so this module stays self-contained.
+// Private-ticket projects where the user only sees their own
+// assignments are left out, so breach lists can't show other agents'
+// tickets.
 async function getAccessibleProjectIds(user) {
-  if (['Admin', 'Manager'].includes(user.role)) return null;
-  const result = await pool.query(
-    'SELECT project_id FROM project_members WHERE user_id = $1',
-    [user.id]
-  );
-  return result.rows.map(r => r.project_id);
+  return boardProjectIds(user);
 }
 
 // GET /api/sla/dashboard — counts + breach lists for the dashboard

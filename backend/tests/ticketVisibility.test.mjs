@@ -10,7 +10,7 @@ const require = createRequire(import.meta.url);
 
 let state;
 async function handle(sql, params = []) {
-  if (/FROM project_members WHERE user_id/.test(sql)) {
+  if (/FROM project_members pm/.test(sql)) {
     return { rows: state.memberships[params[0]] || [] };
   }
   if (/FROM tickets WHERE id/.test(sql)) {
@@ -46,6 +46,14 @@ beforeEach(() => {
       ],
       // Submitter flagged as agent on project 5.
       30: [{ project_id: 5, role_override: null, is_agent: true }],
+      // Tech agent on private project 6; Tech with a Manager override on
+      // private project 7; Submitter member of private project 6.
+      40: [
+        { project_id: 6, role_override: null, is_agent: true, private_tickets: true },
+        { project_id: 4, role_override: null, is_agent: false },
+      ],
+      50: [{ project_id: 6, role_override: 'Manager', is_agent: false, private_tickets: true }],
+      60: [{ project_id: 6, role_override: null, is_agent: false, private_tickets: true }],
     },
     tickets: [
       { id: 100, project_id: 1, submitted_by: 99 }, // someone else, project 1
@@ -53,8 +61,13 @@ beforeEach(() => {
       { id: 102, project_id: 1, submitted_by: 99 }, // followed by 10
       { id: 103, project_id: 2, submitted_by: 99 }, // elevated project
       { id: 104, project_id: 9, submitted_by: 99 }, // unrelated project, followed
+      { id: 200, project_id: 6, submitted_by: 99, assigned_to: 40 }, // private, assigned to 40
+      { id: 201, project_id: 6, submitted_by: 99, assigned_to: 41 }, // private, someone else's
+      { id: 202, project_id: 6, submitted_by: 99, assigned_to: null }, // private, unassigned
+      { id: 203, project_id: 6, submitted_by: 99, assigned_to: 41 }, // private, followed by 40
+      { id: 204, project_id: 6, submitted_by: 60, assigned_to: 41 }, // private, submitted by 60
     ],
-    followers: [[102, 10], [104, 10]],
+    followers: [[102, 10], [104, 10], [203, 40]],
   };
 });
 
@@ -75,7 +88,7 @@ describe('getTicketScope', () => {
   });
   it('Submitter only gets elevated projects as full', async () => {
     const s = await vis.getTicketScope({ id: 10, role: 'Submitter' });
-    expect(s).toEqual({ unrestricted: false, userId: 10, fullProjectIds: [2] });
+    expect(s).toEqual({ unrestricted: false, userId: 10, fullProjectIds: [2], assignedOnlyProjectIds: [] });
   });
 });
 
@@ -84,8 +97,9 @@ describe('scopeClause', () => {
     expect(vis.scopeClause({ unrestricted: true }, 't', 3)).toEqual({ sql: 'TRUE', params: [] });
   });
   it('numbers placeholders from startIndex and covers own + followed', () => {
-    const c = vis.scopeClause({ unrestricted: false, userId: 10, fullProjectIds: [2] }, 't', 3);
-    expect(c.params).toEqual([[2], 10]);
+    const c = vis.scopeClause({ unrestricted: false, userId: 10, fullProjectIds: [2], assignedOnlyProjectIds: [6] }, 't', 3);
+    expect(c.params).toEqual([[2], 10, [6]]);
+    expect(c.sql).toContain('t.project_id = ANY($5::int[]) AND t.assigned_to = $4');
     expect(c.sql).toContain('t.project_id = ANY($3::int[])');
     expect(c.sql).toContain('t.submitted_by = $4');
     expect(c.sql).toContain('ticket_followers');
@@ -106,6 +120,39 @@ describe('canViewTicket', () => {
   it('returns false for missing tickets and true for Admin', async () => {
     expect(await vis.canViewTicket(sub, 999)).toBe(false);
     expect(await vis.canViewTicket({ id: 1, role: 'Admin' }, 100)).toBe(true);
+  });
+});
+
+describe('private-ticket projects', () => {
+  it('splits agents into assigned-only; Manager override keeps the full board', () => {
+    expect(vis.projectAccessFromMemberships('Tech', state.memberships[40]))
+      .toEqual({ fullProjectIds: [4], assignedOnlyProjectIds: [6] });
+    expect(vis.projectAccessFromMemberships('Tech', state.memberships[50]))
+      .toEqual({ fullProjectIds: [6], assignedOnlyProjectIds: [] });
+    expect(vis.projectAccessFromMemberships('Submitter', state.memberships[60]))
+      .toEqual({ fullProjectIds: [], assignedOnlyProjectIds: [] });
+  });
+  it('agents see only their own assignments, follows and submissions', async () => {
+    const tech = { id: 40, role: 'Tech' };
+    expect(await vis.canViewTicket(tech, 200)).toBe(true);
+    expect(await vis.canViewTicket(tech, 201)).toBe(false);
+    expect(await vis.canViewTicket(tech, 202)).toBe(false);
+    expect(await vis.canViewTicket(tech, 203)).toBe(true);
+    // Row passed without assigned_to is re-read rather than guessed.
+    expect(await vis.canViewTicket(tech, { id: 200, project_id: 6, submitted_by: 99 })).toBe(true);
+  });
+  it('project Manager override and global Admin/Manager see everything', async () => {
+    expect(await vis.canViewTicket({ id: 50, role: 'Tech' }, 201)).toBe(true);
+    expect(await vis.canViewTicket({ id: 1, role: 'Manager' }, 201)).toBe(true);
+  });
+  it('submitters still see their own submissions', async () => {
+    expect(await vis.canViewTicket({ id: 60, role: 'Submitter' }, 204)).toBe(true);
+    expect(await vis.canViewTicket({ id: 60, role: 'Submitter' }, 201)).toBe(false);
+  });
+  it('boardProjectIds drops assigned-only projects', async () => {
+    expect(await vis.boardProjectIds({ id: 40, role: 'Tech' })).toEqual([4]);
+    expect(await vis.boardProjectIds({ id: 50, role: 'Tech' })).toEqual([6]);
+    expect(await vis.boardProjectIds({ id: 1, role: 'Admin' })).toBeNull();
   });
 });
 

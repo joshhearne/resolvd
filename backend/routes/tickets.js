@@ -1896,7 +1896,7 @@ router.post('/bulk/comment', requireAuth, requireRole('Admin', 'Manager', 'Tech'
           [id]
         );
         const ticket = tRes.rows[0];
-        if (!ticket) { skipped.push({ id, reason: 'not_found' }); continue; }
+        if (!ticket || !(await canViewTicket(user, ticket.id))) { skipped.push({ id, reason: 'not_found' }); continue; }
         await decryptRow('tickets', ticket);
 
         const patch = await buildWritePatch(pool, 'comments', { body });

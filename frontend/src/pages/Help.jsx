@@ -470,6 +470,7 @@ function SectionProjects({ role }) {
           <Feature name="Set role override per member" roles={PRIV} note="Valid overrides: Admin, Manager, Tech, Submitter, Viewer. Elevates or restricts access within this project only." />
           <Feature name="Mark member as Agent" roles={PRIV} note="Eligible for ticket assignment, agent-mentions, escalation rotation, and handler-only features (e.g. Notes) on this project. Tech overrides auto-tick this." />
           <Feature name="Enable external vendor workflow" roles={PRIV} note="Unlocks external status field and vendor email features on all tickets in this project." />
+          <Feature name="Hide tickets from other agents" roles={PRIV} note="Project setting. Agents and other members see only tickets assigned to them, plus tickets they submitted or follow — in the ticket list, search, dashboard, SLA card, calendar and asset history. Admins and Managers, and members given an Admin or Manager role override on the project, still see every ticket. Adding someone as a follower shares that one ticket with them." />
         </div>
       </>}
     </div>

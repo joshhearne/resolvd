@@ -24,6 +24,7 @@ const { requireAuth } = require('../middleware/auth');
 const { generateToken, hashToken } = require('../auth/tokens');
 const { encrypt, decrypt } = require('../services/crypto');
 const { decryptRows } = require('../services/fields');
+const { boardProjectIds } = require('../services/ticketVisibility');
 const sched = require('../services/ticketSchedules');
 const { buildCalendar } = require('../services/ics');
 const holidays = require('../services/holidays');
@@ -59,11 +60,12 @@ async function visibleProjects(user) {
     );
     return r.rows;
   }
+  // Private-ticket projects where the user only sees their own
+  // assignments are left out; their own work still shows in mine.ics.
   const r = await pool.query(
     `SELECT p.id, p.prefix, p.name FROM projects p
-       JOIN project_members pm ON pm.project_id = p.id AND pm.user_id = $1
-      WHERE p.status = 'active' ORDER BY p.name`,
-    [user.id]
+      WHERE p.status = 'active' AND p.id = ANY($1::int[]) ORDER BY p.name`,
+    [await boardProjectIds(user)]
   );
   return r.rows;
 }
@@ -162,6 +164,7 @@ async function maintenanceEvents(scope) {
     vals.push(scope.projectId);
     where.push(`w.project_id = $${vals.length}`);
   }
+  if (scope.excludePrivate) where.push('NOT COALESCE(p.private_tickets, FALSE)');
   const r = await pool.query(`
     SELECT w.id, w.title, w.description, w.work_notes, w.starts_at, w.ends_at,
            w.updated_at, p.prefix AS project_prefix, p.name AS project_name,
@@ -213,6 +216,7 @@ async function scheduleEvents(scope) {
   const vals = [];
   if (scope.userId) { vals.push(scope.userId); where.push(`s.assigned_to = $${vals.length}`); }
   if (scope.projectId) { vals.push(scope.projectId); where.push(`s.project_id = $${vals.length}`); }
+  if (scope.excludePrivate) where.push('NOT COALESCE(p.private_tickets, FALSE)');
   const r = await pool.query(`
     SELECT s.*, p.prefix AS project_prefix, p.name AS project_name,
            u.display_name AS assignee_name
@@ -310,7 +314,9 @@ router.get('/feed/:token/all.ics', async (req, res) => {
   try {
     const u = await ownerFromToken(req.params.token);
     if (!u || !STAFF.includes(u.role)) return notFound(res);
-    const events = [...(await maintenanceEvents({})), ...(await scheduleEvents({}))];
+    // Techs don't get the boards of private-ticket projects.
+    const all = ALL_PROJECTS.includes(u.role) ? {} : { excludePrivate: true };
+    const events = [...(await maintenanceEvents(all)), ...(await scheduleEvents(all))];
     sendIcs(res, 'scheduled-work.ics', buildCalendar({
       name: 'Resolvd · All scheduled work',
       description: 'All maintenance windows and recurring tickets',
