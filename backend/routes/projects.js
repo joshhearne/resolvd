@@ -3,7 +3,8 @@ const { pool } = require('../db/pool');
 const { requireAuth, requireRole } = require('../middleware/auth');
 const { getRestrictionDefaults, effectiveFlag } = require('../services/restrictions');
 const { getTicketScope, scopeClause } = require('../services/ticketVisibility');
-const { isProjectManager } = require('../services/ticketHelpers');
+const { isProjectManager, isProjectHandler } = require('../services/ticketHelpers');
+const workstreams = require('../services/workstreams');
 const { decryptRows } = require('../services/fields');
 const deps = require('../services/dependencies');
 const projectStatuses = require('../services/projectStatuses');
@@ -125,6 +126,7 @@ router.get('/:id', requireAuth, async (req, res) => {
       effective_restrict_mentions: effectiveFlag(project.restrict_mentions_to_members, defaults.mentions),
       // Time needed: the project's unit, else the org default.
       org_estimate_default_unit: (await require('../services/timeTracking').getSettings()).estimate_default_unit || 'days',
+      workstreams: await workstreams.list(pool, req.params.id),
       // Tickets per status in this project, so turning one off can warn.
       status_usage: (await pool.query(
         `SELECT 'internal' AS kind, internal_status AS name, COUNT(*)::int AS n FROM tickets WHERE project_id = $1 GROUP BY internal_status
@@ -143,7 +145,7 @@ router.get('/:id', requireAuth, async (req, res) => {
 // PATCH /api/projects/:id — Admin only
 router.patch('/:id', requireAuth, requireRole('Admin', 'Manager'), async (req, res) => {
   try {
-    const { name, description, status, has_external_vendor, default_assignee_id, restrict_followers_to_members, restrict_mentions_to_members, auto_add_new_users, ai_context_md, ai_context_enabled, allow_asset_linking, asset_company_ids, private_tickets, project_management, estimate_default_unit, disabled_status_ids } = req.body;
+    const { name, description, status, has_external_vendor, default_assignee_id, restrict_followers_to_members, restrict_mentions_to_members, auto_add_new_users, ai_context_md, ai_context_enabled, allow_asset_linking, asset_company_ids, private_tickets, project_management, estimate_default_unit, disabled_status_ids, workstreams_enabled } = req.body;
     const updates = {};
     if (name !== undefined) updates.name = name.trim();
     if (description !== undefined) updates.description = description?.trim() || null;
@@ -190,6 +192,8 @@ router.patch('/:id', requireAuth, requireRole('Admin', 'Manager'), async (req, r
       }
       updates.estimate_default_unit = estimate_default_unit || null;
     }
+    // Workstream numbering (project-management projects).
+    if (workstreams_enabled !== undefined) updates.workstreams_enabled = workstreams_enabled === true || workstreams_enabled === 'true';
     // Statuses the project doesn't use. Admin only.
     if (disabled_status_ids !== undefined) {
       if (req.session.user.role !== 'Admin') return res.status(403).json({ error: 'Only Admins can change a project\'s statuses' });
@@ -300,6 +304,62 @@ async function purgeCounts(client, projectId) {
   return out;
 }
 
+// Workstreams — lettered sub-series of ticket numbers on a project-
+// management project (see services/workstreams.js). Project handlers
+// (agents, Techs, Managers, Admins) add one, so filing work is never stuck;
+// project Admins / Managers rename or delete them.
+async function workstreamGuard(req, res, level) {
+  const user = req.session.user;
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) { res.status(400).json({ error: 'Invalid project id' }); return null; }
+  const p = (await pool.query('SELECT id, project_management, workstreams_enabled FROM projects WHERE id = $1', [id])).rows[0];
+  if (!p) { res.status(404).json({ error: 'Project not found' }); return null; }
+  const ok = level === 'manage'
+    ? await isProjectManager(pool, { userId: user.id, role: user.role, projectId: id })
+    : await isProjectHandler(pool, { userId: user.id, role: user.role, projectId: id });
+  if (!ok) { res.status(403).json({ error: level === 'manage' ? 'Only project Admins and Managers can change workstreams' : 'Only the project\'s agents can add workstreams' }); return null; }
+  if (!p.project_management || !p.workstreams_enabled) {
+    res.status(400).json({ error: 'Turn on workstreams in the project settings first' });
+    return null;
+  }
+  return id;
+}
+function sendErr(res, e) {
+  if (e.httpStatus) return res.status(e.httpStatus).json({ error: e.message });
+  console.error('workstreams:', e);
+  return res.status(500).json({ error: 'Database error' });
+}
+
+router.post('/:id/workstreams', requireAuth, async (req, res) => {
+  try {
+    const id = await workstreamGuard(req, res, 'add');
+    if (!id) return;
+    const w = await workstreams.create(pool, id, req.body || {}, req.session.user.id);
+    res.status(201).json(w);
+  } catch (e) { sendErr(res, e); }
+});
+
+router.patch('/:id/workstreams/:wid', requireAuth, async (req, res) => {
+  try {
+    const id = await workstreamGuard(req, res, 'manage');
+    if (!id) return;
+    if (req.body?.code !== undefined) {
+      return res.status(400).json({ error: 'A workstream\'s letter is part of its ticket numbers and can\'t be changed; add a new workstream instead' });
+    }
+    await workstreams.rename(pool, id, Number(req.params.wid), req.body?.title);
+    res.json(await workstreams.list(pool, id));
+  } catch (e) { sendErr(res, e); }
+});
+
+router.delete('/:id/workstreams/:wid', requireAuth, async (req, res) => {
+  try {
+    const id = await workstreamGuard(req, res, 'manage');
+    if (!id) return;
+    await workstreams.remove(pool, id, Number(req.params.wid));
+    res.json(await workstreams.list(pool, id));
+  } catch (e) { sendErr(res, e); }
+});
+
 // GET /api/projects/:id/plan — the project-management dashboard: the
 // tickets (with start/due dates, status, assignee), the dependency edges
 // touching them, and the internal statuses in board order.
@@ -314,7 +374,7 @@ router.get('/:id/plan', requireAuth, async (req, res) => {
     const user = req.session.user;
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid project id' });
-    const pr = await pool.query('SELECT id, name, prefix, status, project_management FROM projects WHERE id = $1', [id]);
+    const pr = await pool.query('SELECT id, name, prefix, status, project_management, workstreams_enabled FROM projects WHERE id = $1', [id]);
     const project = pr.rows[0];
     if (!project) return res.status(404).json({ error: 'Project not found' });
     if (user.role !== 'Admin' && user.role !== 'Manager') {
@@ -332,7 +392,7 @@ router.get('/:id/plan', requireAuth, async (req, res) => {
     const tr = await pool.query(
       `SELECT t.id, t.internal_ref, t.title, t.title_enc, t.internal_status, t.effective_priority,
               t.assigned_to, u.display_name AS assignee_name,
-              t.start_at, t.due_at, t.created_at, t.resolved_at, t.estimate_value, t.estimate_unit
+              t.start_at, t.due_at, t.created_at, t.resolved_at, t.estimate_value, t.estimate_unit, t.workstream_id
          FROM tickets t LEFT JOIN users u ON u.id = t.assigned_to
         WHERE t.project_id = $1 AND ${c.sql} ${own}
         ORDER BY COALESCE(t.start_at, t.created_at), t.id
@@ -352,6 +412,7 @@ router.get('/:id/plan', requireAuth, async (req, res) => {
         assigned_to: t.assigned_to, assignee_name: t.assignee_name || null,
         estimate_value: t.estimate_value == null ? null : Number(t.estimate_value),
         estimate_unit: t.estimate_unit || null,
+        workstream_id: t.workstream_id || null,
         start_at: t.start_at, due_at: t.due_at, created_at: t.created_at, resolved_at: t.resolved_at,
       };
     });
@@ -389,6 +450,7 @@ router.get('/:id/plan', requireAuth, async (req, res) => {
       linked,
       dependencies: er.rows,
       statuses: statusList,
+      workstreams: await workstreams.list(pool, id),
       can_manage: canManage,
       own_items_only: !canManage,
       truncated,

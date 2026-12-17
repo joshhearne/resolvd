@@ -298,6 +298,22 @@ async function initSchema() {
     await client.query(`ALTER TABLE projects ADD COLUMN IF NOT EXISTS estimate_default_unit TEXT`);
     // Statuses this project doesn't use (status ids; see services/projectStatuses.js).
     await client.query(`ALTER TABLE projects ADD COLUMN IF NOT EXISTS disabled_status_ids INTEGER[] NOT NULL DEFAULT '{}'`);
+    // Workstreams: lettered sub-series of ticket numbers (services/workstreams.js).
+    await client.query(`ALTER TABLE projects ADD COLUMN IF NOT EXISTS workstreams_enabled BOOLEAN NOT NULL DEFAULT FALSE`);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS project_workstreams (
+        id SERIAL PRIMARY KEY,
+        project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        code TEXT NOT NULL CHECK (code ~ '^[A-Z]{1,2}$'),
+        title TEXT NOT NULL,
+        counter INTEGER NOT NULL DEFAULT 0,
+        created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (project_id, code)
+      )
+    `);
+    await client.query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS workstream_id INTEGER REFERENCES project_workstreams(id) ON DELETE SET NULL`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_tickets_workstream ON tickets(workstream_id) WHERE workstream_id IS NOT NULL`);
     await client.query(`DO $$ BEGIN
       ALTER TABLE projects ADD CONSTRAINT projects_estimate_default_unit_check CHECK (estimate_default_unit IN ('minutes','hours','days'));
     EXCEPTION WHEN duplicate_object THEN NULL; END $$`);

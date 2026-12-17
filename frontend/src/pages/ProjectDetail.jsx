@@ -5,6 +5,7 @@ import { api } from "../utils/api";
 import { useAuth } from "../context/AuthContext";
 import { useBranding } from "../context/BrandingContext";
 import { useStatuses } from "../context/StatusesContext";
+import { NewWorkstreamForm } from "../components/WorkstreamPicker";
 import PageShell from "../components/PageShell";
 import AiRewriteButton from "../components/AiRewriteButton";
 
@@ -116,6 +117,7 @@ export default function ProjectDetail() {
           project_management: proj.project_management === true,
           estimate_default_unit: proj.estimate_default_unit || "",
           disabled_status_ids: proj.disabled_status_ids || [],
+          workstreams_enabled: proj.workstreams_enabled === true,
         });
         api.get('/api/companies').then(setCompanies).catch(() => setCompanies([]));
         setAllUsers(users);
@@ -155,6 +157,7 @@ export default function ProjectDetail() {
         private_tickets: editForm.private_tickets,
         project_management: editForm.project_management,
         estimate_default_unit: editForm.estimate_default_unit || null,
+        workstreams_enabled: editForm.workstreams_enabled,
         ...(user?.role === "Admin" ? { disabled_status_ids: editForm.disabled_status_ids } : {}),
       });
       setProject((p) => ({ ...p, ...updated }));
@@ -528,6 +531,28 @@ export default function ProjectDetail() {
                     <span className="text-[11px] text-fg-muted">by default (business time)</span>
                   </label>
                 )}
+                {editForm.project_management && (
+                  <div className="mt-2 flex items-start gap-2">
+                    <input
+                      type="checkbox"
+                      id="edit_workstreams_enabled"
+                      checked={!!editForm.workstreams_enabled}
+                      onChange={(e) => setEditForm((f) => ({ ...f, workstreams_enabled: e.target.checked }))}
+                      className="h-4 w-4 mt-0.5 rounded border-border-strong text-brand focus:ring-brand/40"
+                    />
+                    <div>
+                      <label htmlFor="edit_workstreams_enabled" className="text-sm text-fg">
+                        Number work by workstream
+                      </label>
+                      <p className="text-[11px] text-fg-muted">
+                        Group the plan into lettered workstreams (A · Site prep, B · Network…). Each new ticket
+                        picks one and is numbered from it: {project.prefix}-A001 to {project.prefix}-A999, or{" "}
+                        {project.prefix}-AA01 to {project.prefix}-AA99 for two letters. Tickets already filed keep
+                        their numbers until they&apos;re given a workstream.
+                      </p>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
             {user?.role === "Admin" && (
@@ -770,6 +795,14 @@ export default function ProjectDetail() {
           </Link>
         </div>
       </div>
+
+      {project.project_management && project.workstreams_enabled && (
+        <WorkstreamsCard
+          project={project}
+          canManage={["Admin", "Manager"].includes(user?.role)}
+          onChange={(list) => setProject((p) => ({ ...p, workstreams: list }))}
+        />
+      )}
 
       {/* Members card */}
       <div className="bg-surface border border-border rounded-lg shadow-sm">
@@ -1279,6 +1312,93 @@ function ProjectStatusesField({ disabledIds, usage, hasVendor, onChange }) {
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+// Workstreams of a project that numbers its work by workstream: add,
+// rename, and delete empty ones. The letter can't change once issued.
+function WorkstreamsCard({ project, canManage, onChange }) {
+  const list = project.workstreams || [];
+  const [renaming, setRenaming] = useState(null); // { id, title }
+  const [adding, setAdding] = useState(false);
+
+  async function rename() {
+    try {
+      onChange(await api.patch(`/api/projects/${project.id}/workstreams/${renaming.id}`, { title: renaming.title }));
+      setRenaming(null);
+      toast.success("Workstream renamed");
+    } catch (e) {
+      toast.error(e.message);
+    }
+  }
+  async function remove(w) {
+    if (!window.confirm(`Delete workstream ${w.code} · ${w.title}?`)) return;
+    try {
+      onChange(await api.delete(`/api/projects/${project.id}/workstreams/${w.id}`));
+      toast.success("Workstream deleted");
+    } catch (e) {
+      toast.error(e.message);
+    }
+  }
+
+  return (
+    <div className="bg-surface border border-border rounded-lg shadow-sm">
+      <div className="flex items-center justify-between px-5 py-3 border-b border-border">
+        <h2 className="font-medium text-fg">Workstreams</h2>
+        {!adding && (
+          <button onClick={() => setAdding(true)} className="btn-secondary btn btn-sm text-xs">+ Add workstream</button>
+        )}
+      </div>
+      {adding && (
+        <div className="px-5 py-3 border-b border-border bg-surface-2/40">
+          <NewWorkstreamForm
+            projectId={project.id}
+            idPrefix="card-ws"
+            onCreated={(w) => { onChange([...list, w].sort((a, b) => a.code.length - b.code.length || a.code.localeCompare(b.code))); setAdding(false); }}
+            onCancel={() => setAdding(false)}
+          />
+        </div>
+      )}
+      {list.length === 0 ? (
+        <p className="px-5 py-4 text-sm text-fg-dim">No workstreams yet. Add the first one, or add one while filing a ticket.</p>
+      ) : (
+        <ul className="divide-y divide-border">
+          {list.map((w) => (
+            <li key={w.id} className="flex flex-wrap items-center gap-3 px-5 py-2.5">
+              <span className="w-10 font-mono text-sm font-semibold text-fg">{w.code}</span>
+              {renaming?.id === w.id ? (
+                <span className="flex min-w-0 flex-1 items-center gap-2">
+                  <label htmlFor={`ws-rename-${w.id}`} className="sr-only">Title for {w.code}</label>
+                  <input
+                    id={`ws-rename-${w.id}`}
+                    value={renaming.title}
+                    maxLength={80}
+                    onChange={(e) => setRenaming({ ...renaming, title: e.target.value })}
+                    onKeyDown={(e) => { if (e.key === "Enter") rename(); if (e.key === "Escape") setRenaming(null); }}
+                    className="min-w-0 flex-1 border border-border-strong rounded px-2 py-1 text-sm bg-surface"
+                  />
+                  <button onClick={rename} className="text-xs text-brand hover:underline">Save</button>
+                  <button onClick={() => setRenaming(null)} className="text-xs text-fg-dim">Cancel</button>
+                </span>
+              ) : (
+                <span className="min-w-0 flex-1 text-sm text-fg">{w.title}</span>
+              )}
+              <span className="text-xs text-fg-muted">
+                {w.ticket_count} ticket{w.ticket_count === 1 ? "" : "s"} · {w.next_ref ? `next ${w.next_ref}` : "full"}
+              </span>
+              {canManage && renaming?.id !== w.id && (
+                <span className="flex gap-3">
+                  <button onClick={() => setRenaming({ id: w.id, title: w.title })} className="text-xs text-brand hover:underline">Rename</button>
+                  {w.ticket_count === 0 && (
+                    <button onClick={() => remove(w)} className="text-xs text-fg-dim hover:text-red-500">Delete</button>
+                  )}
+                </span>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

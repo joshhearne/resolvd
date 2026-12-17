@@ -38,6 +38,15 @@ export default function ProjectPlan() {
     try { return localStorage.getItem("plan.view") || "board"; } catch { return "board"; }
   });
   const [showDone, setShowDone] = useState(false);
+  // Workstream filter: "" = all, a workstream id, or "none". Remembered per project.
+  const wsKey = `plan.workstream.${id}`;
+  const [wsFilter, setWsFilter] = useState(() => {
+    try { return localStorage.getItem(`plan.workstream.${id}`) || ""; } catch { return ""; }
+  });
+  function pickWorkstream(v) {
+    setWsFilter(v);
+    try { if (v) localStorage.setItem(wsKey, v); else localStorage.removeItem(wsKey); } catch { /* private mode */ }
+  }
 
   const load = useCallback(async () => {
     try {
@@ -76,14 +85,25 @@ export default function ProjectPlan() {
       if (!blocked.complete) waiting.set(blocker.id, (waiting.get(blocker.id) || 0) + 1);
     }
     const cutoff = Date.now() - RECENT_DONE_DAYS * DAY;
+    const wsOn = plan.project.workstreams_enabled && (plan.workstreams || []).length > 0;
+    const wsCode = new Map((plan.workstreams || []).map((w) => [w.id, w.code]));
+    // A remembered workstream that no longer exists shows everything.
+    const filterOn = wsOn && wsFilter && (wsFilter === "none" || wsCode.has(Number(wsFilter)));
+    const inWorkstream = (t) => !filterOn
+      || (wsFilter === "none" ? !t.workstream_id : String(t.workstream_id) === wsFilter);
     const visible = plan.tickets.filter(
-      (t) => showDone || !t.complete || (t.resolved_at && new Date(t.resolved_at).getTime() >= cutoff),
+      (t) => (showDone || !t.complete || (t.resolved_at && new Date(t.resolved_at).getTime() >= cutoff)) && inWorkstream(t),
     );
+    // Birds-eye view: keep each workstream's work together (A before B).
+    if (wsOn) {
+      const key = (t) => wsCode.get(t.workstream_id) || "~";
+      visible.sort((a, b) => key(a).length - key(b).length || key(a).localeCompare(key(b)));
+    }
     const linkedVisible = linked
       .filter((t) => showDone || !t.complete)
       .map((t) => ({ ...t, ...relations.get(t.id) }));
     return { byId, blockedBy, waiting, visible, linked: linkedVisible };
-  }, [plan, showDone]);
+  }, [plan, showDone, wsFilter]);
 
   const canMove = ["Admin", "Manager", "Tech"].includes(user?.role);
 
@@ -146,6 +166,22 @@ export default function ProjectPlan() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3">
+          {project.workstreams_enabled && (plan.workstreams || []).length > 0 && (
+            <label className="flex items-center gap-2 text-xs text-fg">
+              Workstream
+              <select
+                value={wsFilter}
+                onChange={(e) => pickWorkstream(e.target.value)}
+                className="border border-border-strong rounded-md px-2 py-1 text-xs bg-surface"
+              >
+                <option value="">All workstreams</option>
+                {plan.workstreams.map((w) => (
+                  <option key={w.id} value={String(w.id)}>{w.code} · {w.title}</option>
+                ))}
+                {plan.tickets.some((t) => !t.workstream_id) && <option value="none">No workstream</option>}
+              </select>
+            </label>
+          )}
           <label className="flex items-center gap-2 text-xs text-fg">
             <input
               type="checkbox"
@@ -352,7 +388,10 @@ function Timeline({ plan, derived, canEdit, onChanged }) {
     if (e < s) e = s;
     scheduled.push({ t, s, e });
   }
-  scheduled.sort((a, b) => a.s - b.s || a.e - b.e);
+  // Grouped by workstream (A, B, … then none) when the project uses them.
+  const wsOrder = new Map((plan.project.workstreams_enabled ? plan.workstreams || [] : []).map((w, i) => [w.id, i]));
+  const grp = (t) => (wsOrder.size ? wsOrder.get(t.workstream_id) ?? wsOrder.size : 0);
+  scheduled.sort((a, b) => grp(a.t) - grp(b.t) || a.s - b.s || a.e - b.e);
 
   if (scheduled.length === 0) {
     return (

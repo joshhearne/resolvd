@@ -23,7 +23,8 @@ const inboundProcessor = require('../services/inboundProcessor');
 
 const router = express.Router();
 
-const TICKET_REF_RE = /\b([A-Z][A-Z0-9]+-\d+)\b/;
+// PREFIX-0001, or a workstream ticket: PREFIX-A001 / PREFIX-AA01.
+const TICKET_REF_RE = /\b([A-Z][A-Z0-9]+-[A-Z]{0,2}\d+)\b/;
 
 function extractCandidateRef(...sources) {
   for (const src of sources) {
