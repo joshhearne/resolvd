@@ -82,6 +82,7 @@ function presentSettings(s, role) {
     default_visibility: s.default_visibility,
     visibility_choice: s.visibility_choice,
     min_note_chars: s.min_note_chars,
+    estimate_default_unit: s.estimate_default_unit,
     billable_by_default: s.billable_by_default,
     billing_round_increment: s.billing_round_increment,
     billing_round_mode: s.billing_round_mode,

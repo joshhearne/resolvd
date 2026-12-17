@@ -122,6 +122,8 @@ router.get('/:id', requireAuth, async (req, res) => {
       members: membersResult.rows,
       effective_restrict_followers: effectiveFlag(project.restrict_followers_to_members, defaults.followers),
       effective_restrict_mentions: effectiveFlag(project.restrict_mentions_to_members, defaults.mentions),
+      // Time needed: the project's unit, else the org default.
+      org_estimate_default_unit: (await require('../services/timeTracking').getSettings()).estimate_default_unit || 'days',
       defaults,
     });
   } catch (err) {
@@ -133,7 +135,7 @@ router.get('/:id', requireAuth, async (req, res) => {
 // PATCH /api/projects/:id — Admin only
 router.patch('/:id', requireAuth, requireRole('Admin', 'Manager'), async (req, res) => {
   try {
-    const { name, description, status, has_external_vendor, default_assignee_id, restrict_followers_to_members, restrict_mentions_to_members, auto_add_new_users, ai_context_md, ai_context_enabled, allow_asset_linking, asset_company_ids, private_tickets, project_management } = req.body;
+    const { name, description, status, has_external_vendor, default_assignee_id, restrict_followers_to_members, restrict_mentions_to_members, auto_add_new_users, ai_context_md, ai_context_enabled, allow_asset_linking, asset_company_ids, private_tickets, project_management, estimate_default_unit } = req.body;
     const updates = {};
     if (name !== undefined) updates.name = name.trim();
     if (description !== undefined) updates.description = description?.trim() || null;
@@ -173,6 +175,12 @@ router.patch('/:id', requireAuth, requireRole('Admin', 'Manager'), async (req, r
     }
     if (project_management !== undefined) {
       updates.project_management = project_management === true || project_management === 'true';
+    }
+    if (estimate_default_unit !== undefined) {
+      if (estimate_default_unit !== null && estimate_default_unit !== '' && !['minutes', 'hours', 'days'].includes(estimate_default_unit)) {
+        return res.status(400).json({ error: 'estimate_default_unit must be minutes, hours, days or empty' });
+      }
+      updates.estimate_default_unit = estimate_default_unit || null;
     }
     if (allow_asset_linking !== undefined) {
       updates.allow_asset_linking = allow_asset_linking !== false && allow_asset_linking !== 'false';
@@ -215,6 +223,19 @@ router.patch('/:id', requireAuth, requireRole('Admin', 'Manager'), async (req, r
       [...vals, req.params.id]
     );
     if (!result.rows[0]) return res.status(404).json({ error: 'Project not found' });
+    // Project management runs without SLA clocks: turning it on clears the
+    // response / resolve timers on the project's open tickets.
+    if (updates.project_management === true) {
+      await pool.query(
+        `UPDATE tickets
+            SET sla_response_due_at = NULL, sla_resolve_due_at = NULL,
+                sla_response_warn_at = NULL, sla_resolve_warn_at = NULL,
+                sla_response_warned = FALSE, sla_resolve_warned = FALSE,
+                sla_response_breached = FALSE, sla_resolve_breached = FALSE
+          WHERE project_id = $1 AND resolved_at IS NULL`,
+        [req.params.id]
+      );
+    }
     res.json(result.rows[0]);
   } catch (err) {
     console.error(err);

@@ -518,6 +518,28 @@ export default function AdminTimeTracking() {
         </p>
       </div>
 
+      <div className="bg-surface border border-border rounded-lg p-4">
+        <h3 className="text-sm font-semibold text-fg mb-2">Time needed on planned work</h3>
+        <label className="flex flex-wrap items-center gap-2 text-sm text-fg">
+          Enter time needed in
+          <select
+            value={v.estimate_default_unit || "days"}
+            onChange={(e) => set({ estimate_default_unit: e.target.value })}
+            className="input w-28 py-1"
+          >
+            <option value="minutes">Minutes</option>
+            <option value="hours">Hours</option>
+            <option value="days">Days</option>
+          </select>
+          by default
+        </label>
+        <p className="text-xs text-fg-muted mt-1">
+          For tickets in project-management projects. Time needed is business
+          time on the project&apos;s working hours, and a day is one working
+          day. Each project can pick its own unit in its settings.
+        </p>
+      </div>
+
       <div className={`bg-surface border border-border rounded-lg p-4 ${v.enabled ? "" : "opacity-60"}`}>
         <h3 className="text-sm font-semibold text-fg mb-2">Work notes</h3>
         <label className="flex flex-wrap items-center gap-2 text-sm text-fg mb-3">

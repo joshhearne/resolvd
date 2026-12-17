@@ -23,6 +23,8 @@ const { logSupportRead } = require('../middleware/supportAccess');
 const { sendVendorEmail } = require('../services/vendorOutbound');
 const { auditLog, systemComment, isProjectHandler, isProjectManager, isAssignable } = require('../services/ticketHelpers');
 const deps = require('../services/dependencies');
+const schedule = require('../services/schedule');
+const matrix = require('../services/priorityMatrix');
 const vendorSupport = require('../services/vendorSupport');
 const ticketCustomFields = require('../services/ticketCustomFields');
 const { getTicketScope, scopeClause, canViewTicket } = require('../services/ticketVisibility');
@@ -385,7 +387,7 @@ router.get('/', requireAuth, async (req, res) => {
 router.post('/', requireAuth, requireRole('Admin', 'Manager', 'Tech', 'Submitter'), async (req, res) => {
   try {
     const user = req.session.user;
-    const { project_id, title, description, impact = 2, urgency = 2, external_ticket_ref, assigned_to, contact_ids, submitted_by, form_id, custom_fields, follower_ids, exclude_follower_ids, source, due_at, start_at } = req.body;
+    const { project_id, title, description, impact = 2, urgency = 2, external_ticket_ref, assigned_to, contact_ids, submitted_by, form_id, custom_fields, follower_ids, exclude_follower_ids, source, due_at, start_at, impact_level, urgency_level, priority_override, estimate_value, estimate_unit } = req.body;
 
     if (!project_id) return res.status(400).json({ error: 'project_id required' });
     if (!title) return res.status(400).json({ error: 'Title required' });
@@ -419,10 +421,38 @@ router.post('/', requireAuth, requireRole('Admin', 'Manager', 'Tech', 'Submitter
 
     // Verify project exists and is active
     const proj = await pool.query(
-      "SELECT id, default_assignee_id, restrict_followers_to_members FROM projects WHERE id = $1 AND status = 'active'",
+      "SELECT id, default_assignee_id, restrict_followers_to_members, project_management, estimate_default_unit FROM projects WHERE id = $1 AND status = 'active'",
       [project_id]
     );
     if (!proj.rows[0]) return res.status(404).json({ error: 'Project not found or archived' });
+    const isPlanned = proj.rows[0].project_management === true;
+
+    // Time needed (project management): a business-time amount + unit.
+    let estValue = null;
+    let estUnit = null;
+    if (isPlanned && estimate_value != null && estimate_value !== '') {
+      estValue = Number(estimate_value);
+      if (!Number.isFinite(estValue) || estValue <= 0 || estValue > 100000) {
+        return res.status(400).json({ error: 'Time needed must be a positive number' });
+      }
+      estUnit = estimate_unit || proj.rows[0].estimate_default_unit
+        || (await require('../services/timeTracking').getSettings()).estimate_default_unit || 'days';
+      if (!schedule.UNITS.includes(estUnit)) return res.status(400).json({ error: 'Time needed unit must be minutes, hours or days' });
+    }
+    // Planned work needs a start and a due date. No start = today (now);
+    // no due date = start + time needed, on the project's business hours.
+    if (isPlanned && isAgentFiler) {
+      if (!ticketStartAt) ticketStartAt = new Date().toISOString();
+      if (!ticketDueAt) {
+        if (estValue == null) {
+          return res.status(400).json({ error: 'Set a due date, or the time needed so the due date can be worked out' });
+        }
+        const bh = await schedule.calendarFor(pool, proj.rows[0].id);
+        const begin = schedule.nextWorkStart(ticketStartAt, bh);
+        ticketDueAt = schedule.add(begin, schedule.estimateMinutes(estValue, estUnit, bh), bh).toISOString();
+      }
+      if (ticketStartAt > ticketDueAt) return res.status(400).json({ error: 'The start date is after the due date' });
+    }
     // Explicit assignee from the request always wins. Policy match and
     // project default are tried inside the transaction post-INSERT so
     // (a) round_robin cursor increments are atomic and (b) we know the
@@ -484,9 +514,31 @@ router.post('/', requireAuth, requireRole('Admin', 'Manager', 'Tech', 'Submitter
       }
     }
 
-    const imp = Number(impact);
-    const urg = Number(urgency);
-    const computed = computePriority(imp, urg);
+    // Priority: 5-step impact / urgency levels (project management) or the
+    // classic 3-step pair. Agents may override the result.
+    let imp = Number(impact);
+    let urg = Number(urgency);
+    let computed = computePriority(imp, urg);
+    let impLevel = null;
+    let urgLevel = null;
+    if (impact_level != null || urgency_level != null) {
+      if (!matrix.isLevel(impact_level ?? 3) || !matrix.isLevel(urgency_level ?? 3)) {
+        return res.status(400).json({ error: 'Impact and urgency must be 1–5' });
+      }
+      impLevel = Number(impact_level ?? 3);
+      urgLevel = Number(urgency_level ?? 3);
+      imp = matrix.levelToLegacy(impLevel);
+      urg = matrix.levelToLegacy(urgLevel);
+      computed = matrix.priorityFromLevels(impLevel, urgLevel);
+    }
+    let override = null;
+    if (isAgentFiler && priority_override != null && priority_override !== '') {
+      override = Number(priority_override);
+      if (!Number.isInteger(override) || override < 1 || override > 5) {
+        return res.status(400).json({ error: 'priority_override must be 1–5' });
+      }
+    }
+    const effective = override ?? computed;
 
     // Submit-on-behalf: the project's Admins / Managers may file for an
     // active member of the project. Everyone else files under themselves.
@@ -564,15 +616,17 @@ router.post('/', requireAuth, requireRole('Admin', 'Manager', 'Tech', 'Submitter
       const mode = await getMode(client);
       const baseCols = ['project_id', 'internal_ref', 'submitted_by', 'assigned_to',
         'impact', 'urgency', 'computed_priority', 'effective_priority', 'external_ticket_ref',
-        'title_blind_idx', 'form_id', 'source', 'created_by', 'due_at', 'start_at'];
+        'title_blind_idx', 'form_id', 'source', 'created_by', 'due_at', 'start_at',
+        'impact_level', 'urgency_level', 'priority_override', 'estimate_value', 'estimate_unit'];
       const baseValues = [
         Number(project_id), internalRef, effectiveSubmitterId,
         effectiveAssignee || null,
-        imp, urg, computed, computed,
+        imp, urg, computed, effective,
         external_ticket_ref || null,
         mode === 'standard' ? blindIndex.buildIndex(title) : null,
         formId,
         ticketSource, user.id, ticketDueAt, ticketStartAt,
+        impLevel, urgLevel, override, estValue, estUnit,
       ];
       const cols = [...baseCols, ...sensitivePatch.cols];
       const values = [...baseValues, ...sensitivePatch.values];
@@ -1171,14 +1225,101 @@ router.post('/:id/dependencies', numericId, requireAuth, async (req, res) => {
     if (!side) return res.status(400).json({ error: 'Give blocked_by or blocking' });
     const other = await deps.findTicket(pool, req.body[side]);
     if (!other || !(await canViewTicket(user, other.id))) return res.status(404).json({ error: `No ticket ${req.body[side]}` });
-    await transaction((client) => deps.addDependency(client, side === 'blocked_by'
-      ? { blocker: other, blocked: here, userId: user.id }
-      : { blocker: here, blocked: other, userId: user.id }));
-    res.status(201).json(await deps.listFor(pool, here.id));
+    const [blocker, blocked] = side === 'blocked_by' ? [other, here] : [here, other];
+    const depId = await transaction((client) => deps.addDependency(client, { blocker, blocked, userId: user.id }));
+    // Offer to line the dates up: the follower starts when the leader is
+    // due, or the leader is due when the follower starts.
+    let alignment = null;
+    const pm = await pool.query('SELECT project_management FROM projects WHERE id = $1', [here.project_id]);
+    if (pm.rows[0]?.project_management) {
+      const opts = await schedule.alignmentOptions(pool, await schedule.load(pool, blocker.id), await schedule.load(pool, blocked.id));
+      if (opts.follower || opts.leader) alignment = { dependency_id: depId, ...opts };
+    }
+    res.status(201).json({ ...(await deps.listFor(pool, here.id)), dependency_id: depId, alignment });
   } catch (err) {
     if (err.httpStatus) return res.status(err.httpStatus).json({ error: err.message });
     if (err.code === '23505') return res.status(409).json({ error: 'Those tickets are already linked' });
     console.error('dependency add:', err);
+    res.status(500).json({ error: 'Database error' });
+  }
+});
+
+// GET /api/tickets/:id/dependency-candidates?q= — tickets in the same
+// project that could be linked: the most recent ones when q is empty,
+// otherwise matches on ref or title. Only tickets the caller can see;
+// already-linked tickets and the ticket itself are left out.
+router.get('/:id/dependency-candidates', numericId, requireAuth, async (req, res) => {
+  try {
+    const user = req.session.user;
+    const here = await deps.findTicket(pool, req.params.id);
+    if (!here) return res.status(404).json({ error: 'Ticket not found' });
+    const q = String(req.query.q || '').trim().toLowerCase();
+    const c = scopeClause(await getTicketScope(user), 't', 3);
+    const r = await pool.query(
+      `SELECT t.id, t.internal_ref, t.title, t.title_enc, t.internal_status, t.start_at, t.due_at, t.created_at
+         FROM tickets t
+        WHERE t.project_id = $1 AND t.id <> $2 AND ${c.sql}
+          AND NOT EXISTS (SELECT 1 FROM ticket_dependencies d
+                           WHERE (d.blocker_id = $2 AND d.blocked_id = t.id)
+                              OR (d.blocked_id = $2 AND d.blocker_id = t.id))
+        ORDER BY t.created_at DESC, t.id DESC
+        LIMIT 1000`,
+      [here.project_id, here.id, ...c.params]
+    );
+    await decryptRows('tickets', r.rows);
+    const statuses = await deps.statusMap(pool);
+    const matches = q
+      ? r.rows.filter((t) => t.internal_ref.toLowerCase().includes(q) || (t.title || '').toLowerCase().includes(q))
+      : r.rows;
+    // Exact ref hits first, then most recent.
+    matches.sort((a, b) => (b.internal_ref.toLowerCase() === q) - (a.internal_ref.toLowerCase() === q));
+    res.json(matches.slice(0, 15).map((t) => ({
+      id: t.id, ref: t.internal_ref, title: t.title, status: t.internal_status,
+      complete: deps.isComplete(statuses.get(t.internal_status)),
+      start_at: t.start_at, due_at: t.due_at,
+    })));
+  } catch (err) {
+    console.error('dependency candidates:', err);
+    res.status(500).json({ error: 'Database error' });
+  }
+});
+
+// POST /api/tickets/:id/dependencies/:depId/align { move: 'follower' | 'leader' }
+// follower: the blocked ticket starts the next business moment after the
+// blocker is due. leader: the blocker is due at close of business before
+// the blocked ticket starts. Either keeps the moved ticket's duration and
+// pushes back anything downstream that now overlaps.
+router.post('/:id/dependencies/:depId/align', numericId, requireAuth, async (req, res) => {
+  try {
+    const user = req.session.user;
+    const here = await deps.findTicket(pool, req.params.id);
+    if (!here) return res.status(404).json({ error: 'Ticket not found' });
+    if (!(await isProjectManager(pool, { userId: user.id, role: user.role, projectId: here.project_id }))) {
+      return res.status(403).json({ error: 'Only project Admins and Managers can change dependencies' });
+    }
+    const move = req.body?.move;
+    if (!['follower', 'leader'].includes(move)) return res.status(400).json({ error: 'move must be follower or leader' });
+    const result = await transaction(async (client) => {
+      const e = await client.query(
+        'SELECT blocker_id, blocked_id FROM ticket_dependencies WHERE id = $1 AND (blocker_id = $2 OR blocked_id = $2)',
+        [Number(req.params.depId), here.id]
+      );
+      if (!e.rows[0]) throw Object.assign(new Error('Dependency not found'), { httpStatus: 404 });
+      const a = await schedule.load(client, e.rows[0].blocker_id);
+      const b = await schedule.load(client, e.rows[0].blocked_id);
+      const opt = (await schedule.alignmentOptions(client, a, b))[move];
+      if (!opt) throw Object.assign(new Error('Those dates already line up'), { httpStatus: 409 });
+      const target = move === 'follower' ? b : a;
+      const note = move === 'follower' ? `Lined up to start after ${a.internal_ref}` : `Lined up to finish before ${b.internal_ref}`;
+      await schedule.writeDates(client, target, { start_at: opt.start_at, due_at: opt.due_at }, user.id, note);
+      await sla.applyDueDateRule(client, target.id);
+      const moved = await schedule.cascadeFrom(client, target.id, user.id);
+      return [{ id: target.id, ref: target.internal_ref, start_at: opt.start_at, due_at: opt.due_at }, ...moved];
+    });
+    res.json({ moved: result });
+  } catch (err) {
+    if (err.httpStatus) return res.status(err.httpStatus).json({ error: err.message });
+    console.error('dependency align:', err);
     res.status(500).json({ error: 'Database error' });
   }
 });
@@ -1224,6 +1365,7 @@ router.patch('/:id', requireAuth, async (req, res) => {
     const body = { ...(req.body || {}) };
     let autoAdvance = null;
     let enrichSubmitterId = null;
+    let scheduleMoved = [];
 
     const updated = await transaction(async (client) => {
       if (isAdmin && body.external_ticket_ref !== undefined) {
@@ -1324,18 +1466,45 @@ router.patch('/:id', requireAuth, async (req, res) => {
       }
 
       let imp = ticket.impact, urg = ticket.urgency;
-      if ((isAdmin || isSubmitter) && body.impact !== undefined) { imp = Number(body.impact); updates.impact = imp; }
-      if ((isAdmin || isSubmitter) && body.urgency !== undefined) { urg = Number(body.urgency); updates.urgency = urg; }
-      if (updates.impact !== undefined || updates.urgency !== undefined) {
-        updates.computed_priority = computePriority(imp, urg);
+      const levelsSent = (isAdmin || isSubmitter) && (body.impact_level !== undefined || body.urgency_level !== undefined);
+      if (levelsSent) {
+        // 5-step levels (Priority & Scheduling). The legacy pair follows.
+        const iL = body.impact_level !== undefined ? Number(body.impact_level)
+          : (ticket.impact_level ?? matrix.legacyToLevel(ticket.impact));
+        const uL = body.urgency_level !== undefined ? Number(body.urgency_level)
+          : (ticket.urgency_level ?? matrix.legacyToLevel(ticket.urgency));
+        if (!matrix.isLevel(iL) || !matrix.isLevel(uL)) throw httpError(400, 'Impact and urgency must be 1–5');
+        if (iL !== ticket.impact_level || uL !== ticket.urgency_level) {
+          await auditLog(client, {
+            ticketId: ticket.id, userId: user.id, action: 'priority_matrix_change',
+            oldValue: `impact ${ticket.impact_level ?? '-'} / urgency ${ticket.urgency_level ?? '-'}`,
+            newValue: `impact ${iL} / urgency ${uL}`,
+          });
+        }
+        updates.impact_level = iL;
+        updates.urgency_level = uL;
+        imp = updates.impact = matrix.levelToLegacy(iL);
+        urg = updates.urgency = matrix.levelToLegacy(uL);
+        updates.computed_priority = matrix.priorityFromLevels(iL, uL);
         updates.effective_priority = ticket.priority_override ?? updates.computed_priority;
+      } else {
+        if ((isAdmin || isSubmitter) && body.impact !== undefined) { imp = Number(body.impact); updates.impact = imp; }
+        if ((isAdmin || isSubmitter) && body.urgency !== undefined) { urg = Number(body.urgency); updates.urgency = urg; }
+        if (updates.impact !== undefined || updates.urgency !== undefined) {
+          // The classic pair now drives priority; drop any 5-step levels.
+          updates.impact_level = null;
+          updates.urgency_level = null;
+          updates.computed_priority = computePriority(imp, urg);
+          updates.effective_priority = ticket.priority_override ?? updates.computed_priority;
+        }
       }
 
       if (isAdmin && body.priority_override !== undefined) {
         const old = ticket.priority_override;
-        const ovr = body.priority_override === null ? null : Number(body.priority_override);
+        const ovr = body.priority_override === null || body.priority_override === '' ? null : Number(body.priority_override);
+        if (ovr !== null && (!Number.isInteger(ovr) || ovr < 1 || ovr > 5)) throw httpError(400, 'priority_override must be 1–5');
         updates.priority_override = ovr;
-        updates.effective_priority = ovr ?? ticket.computed_priority;
+        updates.effective_priority = ovr ?? updates.computed_priority ?? ticket.computed_priority;
         await auditLog(client, { ticketId: ticket.id, userId: user.id, action: 'priority_override', oldValue: String(old), newValue: String(ovr) });
       }
 
@@ -1561,6 +1730,50 @@ router.patch('/:id', requireAuth, async (req, res) => {
           await auditLog(client, { ticketId: ticket.id, userId: user.id, action: 'start_date_change', oldValue: prev, newValue: next });
         }
       }
+      // Project management: time needed, and keeping a task's duration
+      // when its start moves (a 3-day slip finishes 3 days later too).
+      const planned = isAdmin && ticket.project_id
+        ? (await client.query('SELECT project_management, estimate_default_unit FROM projects WHERE id = $1', [ticket.project_id])).rows[0]
+        : null;
+      const isPlanned = planned?.project_management === true;
+      if (isPlanned && (body.estimate_value !== undefined || body.estimate_unit !== undefined)) {
+        let v = body.estimate_value !== undefined ? body.estimate_value : ticket.estimate_value;
+        let unit = body.estimate_unit !== undefined ? body.estimate_unit : ticket.estimate_unit;
+        if (v === null || v === '') { v = null; unit = null; } else {
+          v = Number(v);
+          if (!Number.isFinite(v) || v <= 0 || v > 100000) throw httpError(400, 'Time needed must be a positive number');
+          unit = unit || planned.estimate_default_unit
+            || (await require('../services/timeTracking').getSettings()).estimate_default_unit || 'days';
+          if (!schedule.UNITS.includes(unit)) throw httpError(400, 'Time needed unit must be minutes, hours or days');
+        }
+        const prevV = ticket.estimate_value == null ? null : Number(ticket.estimate_value);
+        if (prevV !== v || (ticket.estimate_unit || null) !== (unit || null)) {
+          updates.estimate_value = v;
+          updates.estimate_unit = unit;
+          await auditLog(client, {
+            ticketId: ticket.id, userId: user.id, action: 'estimate_change',
+            oldValue: prevV == null ? null : `${prevV} ${ticket.estimate_unit}`,
+            newValue: v == null ? null : `${v} ${unit}`,
+          });
+        }
+      }
+      if (isPlanned && body.due_at === undefined
+          && ((updates.start_at !== undefined && updates.start_at) || (updates.estimate_value !== undefined && updates.estimate_value != null))) {
+        const bh = await schedule.calendarFor(client, ticket.project_id);
+        const dur = updates.estimate_value !== undefined
+          ? schedule.estimateMinutes(updates.estimate_value, updates.estimate_unit, bh)
+          : schedule.durationOf(ticket, bh);
+        const startFrom = updates.start_at !== undefined ? updates.start_at : (ticket.start_at || new Date());
+        if (dur != null && dur > 0) {
+          const next = schedule.add(schedule.nextWorkStart(startFrom, bh), dur, bh).toISOString();
+          const prev = ticket.due_at ? new Date(ticket.due_at).toISOString() : null;
+          if (next !== prev) {
+            updates.due_at = next;
+            dueChanged = true;
+            await auditLog(client, { ticketId: ticket.id, userId: user.id, action: 'due_date_change', oldValue: prev, newValue: next, note: 'Kept the time needed' });
+          }
+        }
+      }
       {
         const start = updates.start_at !== undefined ? updates.start_at : (ticket.start_at ? new Date(ticket.start_at).toISOString() : null);
         const due = updates.due_at !== undefined ? updates.due_at : (ticket.due_at ? new Date(ticket.due_at).toISOString() : null);
@@ -1602,6 +1815,10 @@ router.patch('/:id', requireAuth, async (req, res) => {
         [...finalVals, ticket.id]
       );
       if (dueChanged) await sla.applyDueDateRule(client, ticket.id);
+      // A slip pushes back the work waiting on this ticket.
+      if (isPlanned && (updates.start_at !== undefined || updates.due_at !== undefined)) {
+        scheduleMoved = await schedule.cascadeFrom(client, ticket.id, user.id);
+      }
 
       // Apply AI rewrite log if client passed one (description / title
       // was rewritten via the modal). Snapshot metadata onto the ticket
@@ -1715,6 +1932,7 @@ router.patch('/:id', requireAuth, async (req, res) => {
       await vendorSupport.autoPrompt(ticket.id, { reason: 'priority' });
     }
 
+    if (scheduleMoved.length) updated.schedule_moved = scheduleMoved;
     res.json(updated);
 
     // Fire notifications async (don't block response)
@@ -1947,6 +2165,10 @@ router.post('/bulk', requireAuth, requireRole('Admin'), async (req, res) => {
               `UPDATE tickets SET project_id = $1, internal_ref = $2 WHERE id = $3`,
               [targetProjectId, newRef, ticket.id]
             );
+            // Dependency links stay inside one project; project-management
+            // projects run without SLA clocks.
+            await client.query('DELETE FROM ticket_dependencies WHERE blocker_id = $1 OR blocked_id = $1', [ticket.id]);
+            if (await sla.slaOffForProject(client, targetProjectId)) await sla.clearSla(client, ticket.id);
             const detached = await client.query(
               `DELETE FROM ticket_contacts WHERE ticket_id = $1 RETURNING contact_id`,
               [ticket.id]
@@ -2160,6 +2382,10 @@ async function moveTicketToProject(client, { ticket, target, userId }) {
     `UPDATE tickets SET project_id = $1, internal_ref = $2, updated_at = NOW() WHERE id = $3`,
     [target.id, newRef, ticket.id]
   );
+  // Dependency links stay inside one project; project-management projects
+  // run without SLA clocks.
+  await client.query('DELETE FROM ticket_dependencies WHERE blocker_id = $1 OR blocked_id = $1', [ticket.id]);
+  if (await sla.slaOffForProject(client, target.id)) await sla.clearSla(client, ticket.id);
   // Vendor contacts are project-scoped — drop them on move.
   const detached = await client.query(
     `DELETE FROM ticket_contacts WHERE ticket_id = $1 RETURNING contact_id`,

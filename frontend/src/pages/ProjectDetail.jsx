@@ -58,6 +58,7 @@ export default function ProjectDetail() {
     asset_company_ids: [],
     private_tickets: false,
     project_management: false,
+    estimate_default_unit: "",
   });
   const [companies, setCompanies] = useState([]);
   const [savingSettings, setSavingSettings] = useState(false);
@@ -107,6 +108,7 @@ export default function ProjectDetail() {
           asset_company_ids: proj.asset_company_ids || [],
           private_tickets: proj.private_tickets === true,
           project_management: proj.project_management === true,
+          estimate_default_unit: proj.estimate_default_unit || "",
         });
         api.get('/api/companies').then(setCompanies).catch(() => setCompanies([]));
         setAllUsers(users);
@@ -145,6 +147,7 @@ export default function ProjectDetail() {
         asset_company_ids: editForm.asset_company_ids,
         private_tickets: editForm.private_tickets,
         project_management: editForm.project_management,
+        estimate_default_unit: editForm.estimate_default_unit || null,
       });
       setProject((p) => ({ ...p, ...updated }));
       setEditing(false);
@@ -453,10 +456,28 @@ export default function ProjectDetail() {
                 </label>
                 <p className="text-[11px] text-fg-muted mt-0.5">
                   Run this project as planned work instead of a ticket queue.
-                  Tickets get start dates as well as due dates, can block one
-                  another (work can&apos;t start until the blocking ticket is
-                  complete), and the project gets a board and timeline view.
+                  Tickets get start and due dates and the time they need, can
+                  block one another (work can&apos;t start until the blocking
+                  ticket is complete), and the project gets a board and
+                  timeline view. Response and resolution SLA timers are off
+                  for this project.
                 </p>
+                {editForm.project_management && (
+                  <label className="mt-2 flex flex-wrap items-center gap-2 text-sm text-fg">
+                    Time needed is entered in
+                    <select
+                      value={editForm.estimate_default_unit}
+                      onChange={(e) => setEditForm((f) => ({ ...f, estimate_default_unit: e.target.value }))}
+                      className="border border-border-strong rounded-md px-2 py-1 text-sm bg-surface"
+                    >
+                      <option value="">Org default{project.org_estimate_default_unit ? ` (${project.org_estimate_default_unit})` : ""}</option>
+                    <option value="minutes">Minutes</option>
+                    <option value="hours">Hours</option>
+                    <option value="days">Days</option>
+                    </select>
+                    <span className="text-[11px] text-fg-muted">by default (business time)</span>
+                  </label>
+                )}
               </div>
             </div>
             <div className="flex items-start gap-2">

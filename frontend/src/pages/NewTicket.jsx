@@ -8,12 +8,18 @@ import {
   URGENCY_LABELS,
 } from "../utils/helpers";
 import PriorityBadge from "../components/PriorityBadge";
+import PrioritySliders, { EstimateInput } from "../components/PrioritySliders";
 import { useAuth } from "../context/AuthContext";
 import DuplicateWarningModal from "../components/DuplicateWarningModal";
 import MarkdownEditor from "../components/MarkdownEditor";
 import AiRewriteButton from "../components/AiRewriteButton";
 import PageShell from "../components/PageShell";
 import FollowerPicker from "../components/FollowerPicker";
+
+function todayLocal() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
 
 export default function NewTicket() {
   const navigate = useNavigate();
@@ -39,7 +45,13 @@ export default function NewTicket() {
     source: "web",
     due_date: "",
     due_time: "17:00",
-    start_date: "", // project-management projects only
+    // Project-management projects only: Priority & Scheduling.
+    start_date: "",
+    impact_level: 3,
+    urgency_level: 3,
+    priority_override: null,
+    estimate_value: "",
+    estimate_unit: "days",
     assign_to_me: false,
     assignee_id: "", // project Admins / Managers pick any assignable agent
   });
@@ -90,6 +102,10 @@ export default function NewTicket() {
     let live = true;
     api.get(`/api/projects/${form.project_id}`).then((p) => {
       if (!live) return;
+      if (p.project_management) {
+        const unit = p.estimate_default_unit || p.org_estimate_default_unit || "days";
+        setForm((f) => ({ ...f, estimate_unit: unit, start_date: f.start_date || todayLocal() }));
+      }
       const members = p.members || [];
       setMyProjectRole(members.find((m) => m.user_id === user?.id)?.role_override || null);
       setUsers(members
@@ -368,6 +384,10 @@ export default function NewTicket() {
       const empty = v == null || v === "" || (f.type === "bool" && !v) || (Array.isArray(v) && v.length === 0);
       if (empty) { toast.error(`"${f.label}" is required`); return; }
     }
+    if (isPlanned && isAgentUser && !form.due_date && !(Number(form.estimate_value) > 0)) {
+      toast.error("Set a due date, or the time needed so the due date can be worked out");
+      return;
+    }
     setSubmitting(true);
     try {
       const ticket = await api.post("/api/tickets", {
@@ -376,6 +396,7 @@ export default function NewTicket() {
         description: form.description.trim() || null,
         impact: Number(form.impact),
         urgency: Number(form.urgency),
+        ...(isPlanned ? { impact_level: form.impact_level, urgency_level: form.urgency_level } : {}),
         external_ticket_ref: form.external_ticket_ref.trim() || null,
         contact_ids: selectedContactIds,
         ...(ccFollowers.length ? { follower_ids: ccFollowers.map((f) => f.id) } : {}),
@@ -390,6 +411,10 @@ export default function NewTicket() {
           source: form.source || "web",
           ...(form.due_date ? { due_at: new Date(`${form.due_date}T${form.due_time || "17:00"}`).toISOString() } : {}),
           ...(isPlanned && form.start_date ? { start_at: new Date(`${form.start_date}T09:00`).toISOString() } : {}),
+          ...(isPlanned && form.priority_override != null ? { priority_override: form.priority_override } : {}),
+          ...(isPlanned && Number(form.estimate_value) > 0
+            ? { estimate_value: Number(form.estimate_value), estimate_unit: form.estimate_unit }
+            : {}),
           ...(form.assign_to_me && !canFileOnBehalf ? { assigned_to: user.id } : {}),
         } : {}),
         ...(canFileOnBehalf && form.assignee_id ? { assigned_to: Number(form.assignee_id) } : {}),
@@ -585,6 +610,70 @@ export default function NewTicket() {
           />
         </div>
 
+        {isPlanned ? (
+          <section className="rounded-lg border border-border bg-surface p-4 space-y-4" aria-labelledby="ps-heading">
+            <h2 id="ps-heading" className="text-sm font-semibold text-fg">Priority &amp; Scheduling</h2>
+            <PrioritySliders
+              idPrefix="new-prio"
+              impact={form.impact_level}
+              urgency={form.urgency_level}
+              override={form.priority_override}
+              canOverride={isAgentUser}
+              onChange={(v) => setForm((f) => ({ ...f, ...v }))}
+            />
+            {isAgentUser && (
+              <div className="grid gap-3 sm:grid-cols-3 border-t border-border pt-4">
+                <label className="block">
+                  <span className="block text-sm font-medium text-fg mb-1">Start date</span>
+                  <input
+                    type="date"
+                    aria-label="Start date"
+                    value={form.start_date}
+                    max={form.due_date || undefined}
+                    onChange={(e) => set("start_date", e.target.value)}
+                    className="w-full border border-border-strong rounded-md px-3 py-2 text-sm bg-surface focus:outline-none focus:ring-2 focus:ring-brand/40"
+                  />
+                  <span className="mt-1 block text-[11px] text-fg-dim">Left empty, work starts today.</span>
+                </label>
+                <div>
+                  <span className="block text-sm font-medium text-fg mb-1">Due date</span>
+                  <div className="flex gap-2">
+                    <input
+                      type="date"
+                      aria-label="Due date"
+                      value={form.due_date}
+                      min={form.start_date || undefined}
+                      onChange={(e) => set("due_date", e.target.value)}
+                      className="min-w-0 flex-1 border border-border-strong rounded-md px-3 py-2 text-sm bg-surface focus:outline-none focus:ring-2 focus:ring-brand/40"
+                    />
+                    <input
+                      type="time"
+                      aria-label="Due time"
+                      value={form.due_time}
+                      disabled={!form.due_date}
+                      onChange={(e) => set("due_time", e.target.value)}
+                      className="w-24 border border-border-strong rounded-md px-2 py-2 text-sm bg-surface disabled:opacity-50 focus:outline-none focus:ring-2 focus:ring-brand/40"
+                    />
+                  </div>
+                  <span className="mt-1 block text-[11px] text-fg-dim">
+                    {form.due_date ? "\u00a0" : "Left empty, worked out from the time needed."}
+                  </span>
+                </div>
+                <div>
+                  <span className="block text-sm font-medium text-fg mb-1">Time needed</span>
+                  <EstimateInput
+                    idPrefix="new-est"
+                    value={form.estimate_value}
+                    unit={form.estimate_unit}
+                    onChange={({ value, unit }) => setForm((f) => ({ ...f, estimate_value: value, estimate_unit: unit }))}
+                  />
+                  <span className="mt-1 block text-[11px] text-fg-dim">Business time, on the project&apos;s working hours.</span>
+                </div>
+              </div>
+            )}
+          </section>
+        ) : (
+        <>
         <div className="grid grid-cols-2 gap-4">
           <div>
             <label className="block text-sm font-medium text-fg mb-1">
@@ -635,6 +724,8 @@ export default function NewTicket() {
             (Impact {form.impact} + Urgency {form.urgency})
           </span>
         </div>
+        </>
+        )}
 
         {isAgentUser && (
           <div className="grid grid-cols-1 sm:grid-cols-[1fr_1.6fr_auto] gap-3 items-end">
@@ -650,21 +741,7 @@ export default function NewTicket() {
                 ))}
               </select>
             </label>
-            {isPlanned && (
-              <label className="block">
-                <span className="block text-sm font-medium text-fg mb-1">
-                  Start date <span className="text-fg-dim font-normal">(optional)</span>
-                </span>
-                <input
-                  type="date"
-                  aria-label="Start date"
-                  value={form.start_date}
-                  max={form.due_date || undefined}
-                  onChange={(e) => set("start_date", e.target.value)}
-                  className="w-full border border-border-strong rounded-md px-3 py-2 text-sm bg-surface focus:outline-none focus:ring-2 focus:ring-brand/40"
-                />
-              </label>
-            )}
+            {!isPlanned && (
             <div>
               <span className="block text-sm font-medium text-fg mb-1">
                 Due date <span className="text-fg-dim font-normal">(optional)</span>
@@ -687,6 +764,7 @@ export default function NewTicket() {
                 />
               </div>
             </div>
+            )}
             {!canFileOnBehalf && (
               <label className="flex items-center gap-2 text-sm text-fg sm:pb-2">
                 <input
