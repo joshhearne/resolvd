@@ -44,6 +44,7 @@ import AdminTimeTracking from "./pages/AdminTimeTracking";
 import PrintExport from "./pages/PrintExport";
 import Projects from "./pages/Projects";
 import ProjectDetail from "./pages/ProjectDetail";
+import ProjectPlan from "./pages/ProjectPlan";
 import Inventory from "./pages/Inventory";
 import SoftwareInventory from "./pages/SoftwareInventory";
 import SoftwareLicenses from "./pages/SoftwareLicenses";
@@ -182,6 +183,14 @@ function AppRoutes() {
           element={
             <ProtectedRoute adminOnly>
               <Projects />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="projects/:id/plan"
+          element={
+            <ProtectedRoute>
+              <ProjectPlan />
             </ProtectedRoute>
           }
         />

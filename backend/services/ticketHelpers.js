@@ -51,4 +51,31 @@ async function isProjectHandler(client, { userId, role, projectId }) {
   return row.is_agent === true || GLOBAL_HANDLER_ROLES.has(row.role_override);
 }
 
-module.exports = { auditLog, systemComment, isProjectHandler, GLOBAL_HANDLER_ROLES };
+// "Manager" of a project = global Admin/Manager, or a member given an
+// Admin/Manager role override there. They pick submitters and assignees
+// when filing, and edit dependency chains.
+async function isProjectManager(client, { userId, role, projectId }) {
+  if (role === 'Admin' || role === 'Manager') return true;
+  if (!projectId || !userId) return false;
+  const m = await client.query(
+    'SELECT role_override FROM project_members WHERE project_id = $1 AND user_id = $2',
+    [projectId, userId]
+  );
+  return ['Admin', 'Manager'].includes(m.rows[0]?.role_override);
+}
+
+// Who may be assigned tickets in a project: active project agents, plus
+// global Admin/Manager/Tech (same list as GET /api/agents/eligible).
+async function isAssignable(client, { userId, projectId }) {
+  const r = await client.query(
+    `SELECT 1 FROM users u
+      WHERE u.id = $1 AND u.status = 'active'
+        AND (u.role IN ('Admin', 'Manager', 'Tech')
+             OR EXISTS (SELECT 1 FROM project_members pm
+                         WHERE pm.user_id = u.id AND pm.project_id = $2 AND pm.is_agent = TRUE))`,
+    [userId, projectId]
+  );
+  return r.rows.length > 0;
+}
+
+module.exports = { auditLog, systemComment, isProjectHandler, isProjectManager, isAssignable, GLOBAL_HANDLER_ROLES };

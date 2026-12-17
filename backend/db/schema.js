@@ -258,6 +258,23 @@ async function initSchema() {
     // search and so re-importing the same file skips what's already here.
     await client.query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS legacy_ref TEXT`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_tickets_legacy_ref ON tickets(project_id, legacy_ref) WHERE legacy_ref IS NOT NULL`);
+    // Project management mode: the project is planned work rather than a
+    // support queue. Tickets get a planned start (start_at) next to due_at,
+    // and can block one another (ticket_dependencies: blocker → blocked).
+    await client.query(`ALTER TABLE projects ADD COLUMN IF NOT EXISTS project_management BOOLEAN NOT NULL DEFAULT FALSE`);
+    await client.query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS start_at TIMESTAMPTZ`);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS ticket_dependencies (
+        id SERIAL PRIMARY KEY,
+        blocker_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+        blocked_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+        created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (blocker_id, blocked_id),
+        CHECK (blocker_id <> blocked_id)
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_ticket_dependencies_blocked ON ticket_dependencies(blocked_id)`);
     // Per-project mention/follower scope overrides. NULL means "inherit
     // the org-wide default from branding". TRUE/FALSE explicitly overrides
     // it for this project. Admins (global role) bypass the gate either way.

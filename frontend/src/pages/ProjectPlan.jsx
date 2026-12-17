@@ -1,0 +1,439 @@
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { Link, useParams } from "react-router-dom";
+import toast from "react-hot-toast";
+import { api } from "../utils/api";
+import { useAuth } from "../context/AuthContext";
+import PageShell from "../components/PageShell";
+
+// Project plan: a board (Kanban by internal status) and a timeline
+// (Gantt bars from start to due date, with dependency arrows) for a
+// project run in project-management mode. Visibility follows the ticket
+// grid; the server enforces dependency rules, so a drag that would start
+// blocked work bounces back with the reason.
+
+const DAY = 86400000;
+const RECENT_DONE_DAYS = 14;
+const ZOOMS = { day: 36, week: 14, month: 5 };
+
+function startOfDay(d) {
+  const x = new Date(d);
+  x.setHours(0, 0, 0, 0);
+  return x;
+}
+function fmtDate(d) {
+  return d ? new Date(d).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : "";
+}
+
+export default function ProjectPlan() {
+  const { id } = useParams();
+  const { user } = useAuth();
+  const [plan, setPlan] = useState(null);
+  const [error, setError] = useState("");
+  const [view, setView] = useState(() => {
+    try { return localStorage.getItem("plan.view") || "board"; } catch { return "board"; }
+  });
+  const [showDone, setShowDone] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      setPlan(await api.get(`/api/projects/${id}/plan`));
+      setError("");
+    } catch (e) {
+      setError(e.message);
+    }
+  }, [id]);
+  useEffect(() => { load(); }, [load]);
+
+  function pickView(v) {
+    setView(v);
+    try { localStorage.setItem("plan.view", v); } catch { /* private mode */ }
+  }
+
+  // Derived: which tickets are blocked (an incomplete blocker) and how
+  // many open tickets wait on each.
+  const derived = useMemo(() => {
+    if (!plan) return null;
+    const byId = new Map(plan.tickets.map((t) => [t.id, t]));
+    const blockedBy = new Map();
+    const waiting = new Map();
+    for (const e of plan.dependencies) {
+      const blocker = byId.get(e.blocker_id);
+      const blocked = byId.get(e.blocked_id);
+      if (!blocker || !blocked || blocker.complete) continue;
+      if (!blockedBy.has(blocked.id)) blockedBy.set(blocked.id, []);
+      blockedBy.get(blocked.id).push(blocker.ref);
+      if (!blocked.complete) waiting.set(blocker.id, (waiting.get(blocker.id) || 0) + 1);
+    }
+    const cutoff = Date.now() - RECENT_DONE_DAYS * DAY;
+    const visible = plan.tickets.filter(
+      (t) => showDone || !t.complete || (t.resolved_at && new Date(t.resolved_at).getTime() >= cutoff),
+    );
+    return { byId, blockedBy, waiting, visible };
+  }, [plan, showDone]);
+
+  const canMove = ["Admin", "Manager", "Tech"].includes(user?.role);
+
+  async function moveTicket(ticket, status) {
+    if (ticket.status === status) return;
+    const prev = plan;
+    setPlan((p) => ({
+      ...p,
+      tickets: p.tickets.map((t) => (t.id === ticket.id
+        ? { ...t, status, complete: !!p.statuses.find((s) => s.name === status)?.complete }
+        : t)),
+    }));
+    try {
+      await api.patch(`/api/tickets/${ticket.id}`, { internal_status: status });
+      load();
+    } catch (e) {
+      setPlan(prev);
+      toast.error(e.message);
+    }
+  }
+
+  if (error) {
+    return (
+      <PageShell variant="wide">
+        <p className="text-sm text-red-600">{error}</p>
+      </PageShell>
+    );
+  }
+  if (!plan || !derived) {
+    return (
+      <PageShell variant="wide">
+        <p className="text-sm text-fg-muted">Loading…</p>
+      </PageShell>
+    );
+  }
+
+  const { project } = plan;
+  return (
+    <PageShell variant="wide" className="space-y-4">
+      <div className="text-xs text-fg-muted">
+        <Link to="/projects" className="hover:text-brand">Projects</Link>
+        <span className="mx-1">/</span>
+        {["Admin", "Manager"].includes(user?.role) ? (
+          <Link to={`/projects/${project.id}`} className="hover:text-brand">{project.name}</Link>
+        ) : (
+          <span>{project.name}</span>
+        )}
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2">
+            <span className="font-mono text-sm bg-surface-2 px-2 py-0.5 rounded">{project.prefix}</span>
+            <h1 className="text-lg font-semibold text-fg">{project.name} plan</h1>
+          </div>
+          <p className="text-xs text-fg-muted mt-0.5">
+            {derived.visible.length} ticket{derived.visible.length === 1 ? "" : "s"}
+            {plan.truncated && " (showing the first 2,000)"}
+            {!project.project_management && " · project-management mode is off for this project"}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="flex items-center gap-2 text-xs text-fg">
+            <input
+              type="checkbox"
+              checked={showDone}
+              onChange={(e) => setShowDone(e.target.checked)}
+              className="h-4 w-4 rounded border-border-strong"
+            />
+            Show all completed
+          </label>
+          <div className="inline-flex rounded-md border border-border-strong overflow-hidden" role="tablist">
+            {[["board", "Board"], ["timeline", "Timeline"]].map(([k, label]) => (
+              <button
+                key={k}
+                role="tab"
+                aria-selected={view === k}
+                onClick={() => pickView(k)}
+                className={`px-3 py-1.5 text-xs font-medium ${view === k ? "bg-brand text-white" : "bg-surface text-fg hover:bg-surface-2"}`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <Link to={`/tickets/new?project_id=${project.id}`} className="btn-primary btn btn-sm">New ticket</Link>
+        </div>
+      </div>
+
+      {view === "board" ? (
+        <Board plan={plan} derived={derived} canMove={canMove} onMove={moveTicket} />
+      ) : (
+        <Timeline plan={plan} derived={derived} />
+      )}
+    </PageShell>
+  );
+}
+
+function TicketCard({ t, derived, draggable, onDragStart }) {
+  const blockers = derived.blockedBy.get(t.id) || [];
+  const waiting = derived.waiting.get(t.id) || 0;
+  const overdue = t.due_at && !t.complete && new Date(t.due_at) < new Date();
+  return (
+    <div
+      draggable={draggable}
+      onDragStart={onDragStart}
+      className={`rounded-md border bg-surface p-2.5 shadow-sm ${draggable ? "cursor-grab active:cursor-grabbing" : ""} ${blockers.length ? "border-amber-400/70" : "border-border"} ${t.complete ? "opacity-70" : ""}`}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <Link to={`/tickets/${t.id}`} className="font-mono text-[11px] text-brand hover:underline">{t.ref}</Link>
+        {t.assignee_name && (
+          <span className="truncate text-[11px] text-fg-muted" title={t.assignee_name}>{t.assignee_name}</span>
+        )}
+      </div>
+      <p className="mt-1 text-sm text-fg line-clamp-2" title={t.title || ""}>{t.title}</p>
+      <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+        {blockers.length > 0 && (
+          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-800 dark:text-amber-300" title={`Blocked by ${blockers.join(", ")}`}>
+            Blocked by {blockers.join(", ")}
+          </span>
+        )}
+        {waiting > 0 && (
+          <span className="rounded bg-brand/10 px-1.5 py-0.5 text-fg" title="Open tickets that can't start until this one is complete">
+            {waiting} waiting
+          </span>
+        )}
+        {(t.start_at || t.due_at) && (
+          <span className={overdue ? "text-red-600 dark:text-red-400" : "text-fg-muted"}>
+            {t.start_at ? fmtDate(t.start_at) : ""}{t.start_at && t.due_at ? " – " : ""}{t.due_at ? `${t.start_at ? "" : "Due "}${fmtDate(t.due_at)}` : ""}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function Board({ plan, derived, canMove, onMove }) {
+  const [dragId, setDragId] = useState(null);
+  const [over, setOver] = useState(null);
+  const columns = plan.statuses.filter(
+    (s) => !s.is_terminal || derived.visible.some((t) => t.status === s.name),
+  );
+  // Tickets in a status no longer configured still need a column.
+  const known = new Set(plan.statuses.map((s) => s.name));
+  const orphan = [...new Set(derived.visible.filter((t) => !known.has(t.status)).map((t) => t.status))];
+  const all = [...columns, ...orphan.map((name) => ({ name, color: "#888888" }))];
+
+  return (
+    <div className="flex gap-3 overflow-x-auto pb-3">
+      {all.map((s) => {
+        const items = derived.visible.filter((t) => t.status === s.name);
+        return (
+          <div
+            key={s.name}
+            onDragOver={(e) => { if (canMove && dragId) { e.preventDefault(); setOver(s.name); } }}
+            onDragLeave={() => setOver((o) => (o === s.name ? null : o))}
+            onDrop={(e) => {
+              e.preventDefault();
+              setOver(null);
+              const t = derived.byId.get(dragId);
+              setDragId(null);
+              if (t) onMove(t, s.name);
+            }}
+            className={`flex w-72 shrink-0 flex-col rounded-lg border bg-surface-2/60 ${over === s.name ? "border-brand" : "border-border"}`}
+          >
+            <div className="flex items-center gap-2 px-3 py-2 border-b border-border">
+              <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: s.color || "#888" }} />
+              <span className="text-xs font-semibold text-fg">{s.name}</span>
+              <span className="ml-auto text-[11px] text-fg-muted">{items.length}</span>
+            </div>
+            <div className="flex min-h-24 flex-col gap-2 p-2">
+              {items.map((t) => (
+                <TicketCard
+                  key={t.id}
+                  t={t}
+                  derived={derived}
+                  draggable={canMove}
+                  onDragStart={(e) => { setDragId(t.id); e.dataTransfer.effectAllowed = "move"; }}
+                />
+              ))}
+              {items.length === 0 && <p className="px-1 py-2 text-[11px] text-fg-dim">No tickets</p>}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+const ROW_H = 34;
+const LABEL_W = 240;
+const HEADER_H = 40;
+
+function Timeline({ plan, derived }) {
+  const [zoom, setZoom] = useState("week");
+  const dayW = ZOOMS[zoom];
+  const statusColor = useMemo(() => new Map(plan.statuses.map((s) => [s.name, s.color])), [plan.statuses]);
+
+  // A bar runs from the start date (or creation) to the due date. Tickets
+  // with neither a start nor a due date aren't scheduled yet.
+  const scheduled = [];
+  const unscheduled = [];
+  for (const t of derived.visible) {
+    if (!t.start_at && !t.due_at) { unscheduled.push(t); continue; }
+    const s = startOfDay(t.start_at || t.created_at);
+    let e = startOfDay(t.due_at || t.start_at);
+    if (e < s) e = s;
+    scheduled.push({ t, s, e });
+  }
+  scheduled.sort((a, b) => a.s - b.s || a.e - b.e);
+
+  if (scheduled.length === 0) {
+    return (
+      <div className="rounded-lg border border-border bg-surface p-6 text-sm text-fg-muted">
+        Nothing is scheduled yet. Give tickets a start or due date and they appear here.
+        <UnscheduledList items={unscheduled} />
+      </div>
+    );
+  }
+
+  const today = startOfDay(new Date());
+  let min = Math.min(...scheduled.map((x) => x.s.getTime()), today.getTime());
+  let max = Math.max(...scheduled.map((x) => x.e.getTime()), today.getTime());
+  min -= 3 * DAY;
+  max += 7 * DAY;
+  // Show at least ~1000px of chart so short plans still fill the panel.
+  max = Math.max(max, min + Math.ceil(1000 / dayW) * DAY);
+  const days = Math.round((max - min) / DAY) + 1;
+  const width = days * dayW;
+  const x = (d) => Math.round((startOfDay(d).getTime() - min) / DAY) * dayW;
+  const rowOf = new Map(scheduled.map((r, i) => [r.t.id, i]));
+  const height = scheduled.length * ROW_H;
+
+  // Header ticks: every day at day zoom, Mondays at week zoom, the 1st at month zoom.
+  const ticks = [];
+  for (let i = 0; i < days; i++) {
+    const d = new Date(min + i * DAY);
+    const show = zoom === "day" || (zoom === "week" && d.getDay() === 1) || (zoom === "month" && d.getDate() === 1);
+    if (show) ticks.push({ d, left: i * dayW });
+  }
+  const tickLabel = (d) => (zoom === "month"
+    ? d.toLocaleDateString(undefined, { month: "short", year: "2-digit" })
+    : zoom === "week" ? fmtDate(d) : String(d.getDate()));
+
+  const arrows = plan.dependencies
+    .filter((e) => rowOf.has(e.blocker_id) && rowOf.has(e.blocked_id))
+    .map((e) => {
+      const a = scheduled[rowOf.get(e.blocker_id)];
+      const b = scheduled[rowOf.get(e.blocked_id)];
+      const x1 = x(a.e) + dayW;
+      const y1 = rowOf.get(e.blocker_id) * ROW_H + ROW_H / 2;
+      const x2 = x(b.s);
+      const y2 = rowOf.get(e.blocked_id) * ROW_H + ROW_H / 2;
+      const late = x2 < x1; // blocked work is planned to start before its blocker ends
+      const d = `M${x1},${y1} H${x1 + 8} V${y2} H${x2}`;
+      return { id: e.id, d, late };
+    });
+
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center gap-2 text-xs">
+        <span className="text-fg-muted">Zoom</span>
+        {Object.keys(ZOOMS).map((z) => (
+          <button
+            key={z}
+            onClick={() => setZoom(z)}
+            className={`rounded px-2 py-1 capitalize ${zoom === z ? "bg-brand text-white" : "bg-surface-2 text-fg hover:bg-surface-2/70"}`}
+          >
+            {z}
+          </button>
+        ))}
+        <span className="ml-auto flex items-center gap-3 text-fg-muted">
+          <span className="flex items-center gap-1"><span className="inline-block h-px w-5 bg-fg-muted" /> depends on</span>
+          <span className="flex items-center gap-1"><span className="inline-block h-px w-5 bg-red-500" /> starts before blocker ends</span>
+        </span>
+      </div>
+      <div className="flex rounded-lg border border-border bg-surface overflow-hidden">
+        {/* Labels */}
+        <div className="shrink-0 border-r border-border" style={{ width: LABEL_W }}>
+          <div className="border-b border-border px-3 text-[11px] font-semibold uppercase tracking-wide text-fg-dim flex items-center" style={{ height: HEADER_H }}>
+            Ticket
+          </div>
+          {scheduled.map(({ t }) => (
+            <div key={t.id} className="flex items-center gap-2 border-b border-border/60 px-3" style={{ height: ROW_H }}>
+              <Link to={`/tickets/${t.id}`} className="shrink-0 font-mono text-[11px] text-brand hover:underline">{t.ref}</Link>
+              <span className="truncate text-xs text-fg" title={t.title || ""}>{t.title}</span>
+            </div>
+          ))}
+        </div>
+        {/* Chart */}
+        <div className="min-w-0 flex-1 overflow-x-auto">
+          <div className="relative" style={{ width, height: HEADER_H + height }}>
+            <div className="sticky top-0 border-b border-border bg-surface" style={{ height: HEADER_H }}>
+              {ticks.map(({ d, left }) => (
+                <span key={left} className="absolute top-3 text-[10px] text-fg-muted whitespace-nowrap" style={{ left: left + 2 }}>
+                  {tickLabel(d)}
+                </span>
+              ))}
+            </div>
+            <div className="absolute left-0 right-0" style={{ top: HEADER_H, height }}>
+              {ticks.map(({ left }) => (
+                <div key={left} className="absolute top-0 bottom-0 border-l border-border/50" style={{ left }} />
+              ))}
+              {scheduled.map((_, i) => (
+                <div key={i} className="absolute left-0 right-0 border-b border-border/40" style={{ top: (i + 1) * ROW_H - 1 }} />
+              ))}
+              <div className="absolute top-0 bottom-0 w-px bg-red-500/70" style={{ left: x(today) + dayW / 2 }} title="Today" />
+              {scheduled.map(({ t, s, e }, i) => {
+                const blocked = (derived.blockedBy.get(t.id) || []).length > 0;
+                const color = statusColor.get(t.status) || "#888888";
+                const left = x(s);
+                const w = Math.max(dayW, x(e) - left + dayW);
+                return (
+                  <Link
+                    key={t.id}
+                    to={`/tickets/${t.id}`}
+                    title={`${t.ref} · ${t.status}${t.start_at ? ` · starts ${fmtDate(t.start_at)}` : ""}${t.due_at ? ` · due ${fmtDate(t.due_at)}` : ""}${blocked ? ` · blocked by ${derived.blockedBy.get(t.id).join(", ")}` : ""}`}
+                    className={`absolute flex items-center overflow-hidden rounded px-1.5 text-[10px] font-medium text-white ${t.complete ? "opacity-50" : ""} ${blocked ? "ring-2 ring-amber-400" : ""}`}
+                    style={{ left, width: w, top: i * ROW_H + 7, height: ROW_H - 14, backgroundColor: color }}
+                  >
+                    {w > 60 && <span className="truncate">{t.assignee_name || t.status}</span>}
+                  </Link>
+                );
+              })}
+              <svg className="pointer-events-none absolute inset-0" width={width} height={height} aria-hidden="true">
+                <defs>
+                  <marker id="plan-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+                    <path d="M0,0 L8,4 L0,8 z" fill="currentColor" />
+                  </marker>
+                </defs>
+                {arrows.map((a) => (
+                  <path
+                    key={a.id}
+                    d={a.d}
+                    fill="none"
+                    strokeWidth="1.5"
+                    className={a.late ? "text-red-500" : "text-fg-muted"}
+                    stroke="currentColor"
+                    markerEnd="url(#plan-arrow)"
+                  />
+                ))}
+              </svg>
+            </div>
+          </div>
+        </div>
+      </div>
+      <UnscheduledList items={unscheduled} />
+    </div>
+  );
+}
+
+function UnscheduledList({ items }) {
+  if (!items.length) return null;
+  return (
+    <div className="rounded-lg border border-border bg-surface p-3">
+      <h3 className="text-xs font-semibold uppercase tracking-wide text-fg-dim">
+        Not scheduled ({items.length})
+      </h3>
+      <ul className="mt-2 flex flex-wrap gap-x-4 gap-y-1">
+        {items.map((t) => (
+          <li key={t.id} className="text-xs">
+            <Link to={`/tickets/${t.id}`} className="font-mono text-brand hover:underline">{t.ref}</Link>{" "}
+            <span className="text-fg">{t.title}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}

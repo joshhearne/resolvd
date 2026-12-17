@@ -558,6 +558,189 @@ function DueDateField({ ticket, canEdit, saving, onSave }) {
   );
 }
 
+// Planned start (project-management projects). Date only: the timeline
+// works in days.
+function StartDateField({ ticket, canEdit, saving, onSave }) {
+  const [editing, setEditing] = useState(false);
+  const [date, setDate] = useState("");
+  const dueDate = ticket.due_at ? localParts(ticket.due_at).date : undefined;
+  if (editing) {
+    return (
+      <div className="flex flex-wrap gap-2">
+        <input type="date" aria-label="Start date" value={date} max={dueDate} onChange={(e) => setDate(e.target.value)}
+          className="border border-border-strong rounded-md px-2 py-1 text-sm min-w-0 flex-1" />
+        <button
+          onClick={async () => {
+            await onSave({ start_at: date ? new Date(`${date}T09:00`).toISOString() : null });
+            setEditing(false);
+          }}
+          disabled={saving}
+          className="btn-primary btn btn-sm"
+        >
+          Save
+        </button>
+        <button onClick={() => setEditing(false)} className="btn-secondary btn btn-sm">×</button>
+      </div>
+    );
+  }
+  return (
+    <div className="flex items-center justify-between gap-2">
+      <span className="text-sm text-fg">
+        {ticket.start_at
+          ? new Date(ticket.start_at).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" })
+          : <span className="text-fg-dim">—</span>}
+      </span>
+      {canEdit && (
+        <span className="flex gap-2">
+          {ticket.start_at && (
+            <button onClick={() => onSave({ start_at: null })} disabled={saving} className="text-xs text-fg-muted hover:text-fg hover:underline">Clear</button>
+          )}
+          <button
+            onClick={() => { setDate(ticket.start_at ? localParts(ticket.start_at).date : ""); setEditing(true); }}
+            className="text-xs text-brand hover:underline"
+          >
+            {ticket.start_at ? "Edit" : "Set"}
+          </button>
+        </span>
+      )}
+    </div>
+  );
+}
+
+// Blocking / trailing tickets. "Blocked by": this ticket's work can't
+// start until those are complete. "Waiting on this": tickets that can't
+// start until this one is complete. Project Admins / Managers edit the
+// chain; everyone else sees it.
+function DependencyRow({ d, canEdit, onRemove }) {
+  return (
+    <li className="flex items-center gap-2 text-sm">
+      <span
+        className={`h-2 w-2 shrink-0 rounded-full ${d.complete ? "bg-green-500" : "bg-amber-500"}`}
+        title={d.complete ? "Complete" : "Not complete"}
+      />
+      {d.hidden ? (
+        <span className="font-mono text-xs text-fg-muted">{d.ref}</span>
+      ) : (
+        <Link to={`/tickets/${d.id}`} className="font-mono text-xs text-brand hover:underline">{d.ref}</Link>
+      )}
+      <span className="min-w-0 flex-1 truncate text-fg" title={d.title || ""}>
+        {d.hidden ? <span className="text-fg-dim">Not visible to you</span> : d.title}
+      </span>
+      <span className="shrink-0 text-[11px] text-fg-muted">{d.status}</span>
+      {canEdit && (
+        <button
+          onClick={() => onRemove(d)}
+          className="shrink-0 text-fg-dim hover:text-red-600"
+          title="Remove link"
+          aria-label={`Remove link to ${d.ref}`}
+        >
+          ×
+        </button>
+      )}
+    </li>
+  );
+}
+
+function DependenciesCard({ ticketId, projectId, onChange }) {
+  const [data, setData] = useState(null);
+  const [adding, setAdding] = useState(null); // 'blocked_by' | 'blocking' | null
+  const [ref, setRef] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      setData(await api.get(`/api/tickets/${ticketId}/dependencies`));
+    } catch {
+      setData({ blocked_by: [], blocking: [], can_edit: false });
+    }
+  }, [ticketId]);
+  useEffect(() => { load(); }, [load]);
+
+  if (!data) return null;
+  const openBlockers = data.blocked_by.filter((d) => !d.complete);
+
+  async function add(e) {
+    e.preventDefault();
+    if (!ref.trim()) return;
+    setBusy(true);
+    try {
+      await api.post(`/api/tickets/${ticketId}/dependencies`, { [adding]: ref.trim() });
+      setRef("");
+      setAdding(null);
+      await load();
+      onChange?.();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function remove(d) {
+    try {
+      await api.delete(`/api/tickets/${ticketId}/dependencies/${d.dependency_id}`);
+      await load();
+      onChange?.();
+    } catch (err) {
+      toast.error(err.message);
+    }
+  }
+
+  const section = (key, title, hint, list) => (
+    <div>
+      <div className="flex items-center justify-between">
+        <h3 className="text-xs font-semibold uppercase tracking-wide text-fg-dim" title={hint}>{title}</h3>
+        {data.can_edit && adding !== key && (
+          <button onClick={() => { setAdding(key); setRef(""); }} className="text-xs text-brand hover:underline">Add</button>
+        )}
+      </div>
+      {list.length > 0 ? (
+        <ul className="mt-1.5 space-y-1.5">
+          {list.map((d) => <DependencyRow key={d.dependency_id} d={d} canEdit={data.can_edit} onRemove={remove} />)}
+        </ul>
+      ) : adding !== key && (
+        <p className="mt-1 text-xs text-fg-dim">None</p>
+      )}
+      {adding === key && (
+        <form onSubmit={add} className="mt-2 flex gap-2">
+          <input
+            autoFocus
+            value={ref}
+            onChange={(e) => setRef(e.target.value)}
+            placeholder="Ticket ref, e.g. PRJ-1042"
+            aria-label={`${title}: ticket ref`}
+            className="min-w-0 flex-1 border border-border-strong rounded-md px-2 py-1 text-sm bg-surface"
+          />
+          <button type="submit" disabled={busy || !ref.trim()} className="btn-primary btn btn-sm">Link</button>
+          <button type="button" onClick={() => setAdding(null)} className="btn-secondary btn btn-sm">×</button>
+        </form>
+      )}
+    </div>
+  );
+
+  return (
+    <div className="bg-surface rounded-lg border border-border shadow-sm p-4 space-y-3">
+      <div className="flex items-center justify-between">
+        <h2 className="text-sm font-semibold text-fg">Dependencies</h2>
+        {projectId && (
+          <Link to={`/projects/${projectId}/plan`} className="text-xs text-brand hover:underline">Project plan</Link>
+        )}
+      </div>
+      {openBlockers.length > 0 && (
+        <p className="rounded-md bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+          Work can&apos;t start until {openBlockers.map((d) => d.ref).join(", ")} {openBlockers.length === 1 ? "is" : "are"} complete.
+        </p>
+      )}
+      {data.blocking.some((d) => !d.complete) && (
+        <p className="rounded-md bg-brand/10 px-3 py-2 text-xs text-fg">
+          {data.blocking.filter((d) => !d.complete).length} ticket{data.blocking.filter((d) => !d.complete).length === 1 ? " is" : "s are"} waiting on this one.
+        </p>
+      )}
+      {section("blocked_by", "Blocked by", "This ticket can't start until these are complete", data.blocked_by)}
+      {section("blocking", "Waiting on this", "These can't start until this ticket is complete", data.blocking)}
+    </div>
+  );
+}
+
 // Where the ticket came from. Set automatically for email, alerts and
 // schedules; agents can correct it.
 function SourceField({ ticket, canEdit, saving, onSave }) {
@@ -3233,6 +3416,11 @@ export default function TicketDetail() {
             </dl>
           </div>
 
+          {/* Blocking / trailing tickets (project-management projects) */}
+          {ticket.project_management && (
+            <DependenciesCard ticketId={ticket.id} projectId={ticket.project_id} />
+          )}
+
           {/* Linked asset (per-project gated) */}
           {project?.allow_asset_linking && (
             <AssetLinkCard
@@ -3388,6 +3576,11 @@ export default function TicketDetail() {
                     saving={saving}
                     onSave={patch}
                   />
+                </Field>
+              )}
+              {(ticket.start_at || (isAdmin && ticket.project_management)) && (
+                <Field label="Start date">
+                  <StartDateField ticket={ticket} canEdit={isAdmin} saving={saving} onSave={patch} />
                 </Field>
               )}
               {(isAdmin || ticket.due_at) && (

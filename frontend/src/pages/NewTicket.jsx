@@ -39,7 +39,9 @@ export default function NewTicket() {
     source: "web",
     due_date: "",
     due_time: "17:00",
+    start_date: "", // project-management projects only
     assign_to_me: false,
+    assignee_id: "", // project Admins / Managers pick any assignable agent
   });
   const [sources, setSources] = useState([]);
   // Captured from the AI modal when the user accepts a description
@@ -56,9 +58,15 @@ export default function NewTicket() {
   // Automatic followers (you, plus the submitter when filing on behalf)
   // show as chips too; removing one opts them out of the auto-follow.
   const [removedAutoIds, setRemovedAutoIds] = useState([]);
+  // Members of the chosen project (submitter choices) and the people who
+  // can be assigned there. A project Admin / Manager (global role, or a
+  // Manager / Admin override on this project) may file for a member and
+  // pick the assignee.
   const [users, setUsers] = useState([]);
+  const [assignees, setAssignees] = useState([]);
+  const [myProjectRole, setMyProjectRole] = useState(null);
   const [onBehalfOfId, setOnBehalfOfId] = useState("");
-  const canFileOnBehalf = ["Admin", "Manager"].includes(user?.role);
+  const canFileOnBehalf = ["Admin", "Manager"].includes(user?.role) || ["Admin", "Manager"].includes(myProjectRole);
   const isAgentUser = ["Admin", "Manager", "Tech"].includes(user?.role);
   useEffect(() => {
     if (!isAgentUser) return;
@@ -73,9 +81,28 @@ export default function NewTicket() {
   const [cfValues, setCfValues] = useState({}); // def_id -> value
 
   useEffect(() => {
-    if (!canFileOnBehalf) return;
-    api.get("/api/users").then(setUsers).catch(() => setUsers([]));
-  }, [canFileOnBehalf]);
+    setOnBehalfOfId("");
+    setForm((f) => ({ ...f, assignee_id: "" }));
+    setUsers([]);
+    setAssignees([]);
+    setMyProjectRole(null);
+    if (!form.project_id) return;
+    let live = true;
+    api.get(`/api/projects/${form.project_id}`).then((p) => {
+      if (!live) return;
+      const members = p.members || [];
+      setMyProjectRole(members.find((m) => m.user_id === user?.id)?.role_override || null);
+      setUsers(members
+        .filter((m) => m.status === "active")
+        .map((m) => ({ id: m.user_id, display_name: m.display_name, email: m.email, status: m.status, role: m.role_override || m.global_role })));
+    }).catch(() => {});
+    if (isAgentUser) {
+      api.get(`/api/agents/eligible?project_id=${form.project_id}`)
+        .then((r) => { if (live) setAssignees(r || []); })
+        .catch(() => {});
+    }
+    return () => { live = false; };
+  }, [form.project_id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     api
@@ -115,6 +142,7 @@ export default function NewTicket() {
   const selectedProject = projects.find(
     (p) => String(p.id) === String(form.project_id),
   );
+  const isPlanned = selectedProject?.project_management === true;
   const hasExternalVendor = selectedProject
     ? selectedProject.has_external_vendor !== false
     : true;
@@ -361,8 +389,10 @@ export default function NewTicket() {
         ...(isAgentUser ? {
           source: form.source || "web",
           ...(form.due_date ? { due_at: new Date(`${form.due_date}T${form.due_time || "17:00"}`).toISOString() } : {}),
-          ...(form.assign_to_me ? { assigned_to: user.id } : {}),
+          ...(isPlanned && form.start_date ? { start_at: new Date(`${form.start_date}T09:00`).toISOString() } : {}),
+          ...(form.assign_to_me && !canFileOnBehalf ? { assigned_to: user.id } : {}),
         } : {}),
+        ...(canFileOnBehalf && form.assignee_id ? { assigned_to: Number(form.assignee_id) } : {}),
       });
 
       if (pendingFiles.length > 0) {
@@ -620,6 +650,21 @@ export default function NewTicket() {
                 ))}
               </select>
             </label>
+            {isPlanned && (
+              <label className="block">
+                <span className="block text-sm font-medium text-fg mb-1">
+                  Start date <span className="text-fg-dim font-normal">(optional)</span>
+                </span>
+                <input
+                  type="date"
+                  aria-label="Start date"
+                  value={form.start_date}
+                  max={form.due_date || undefined}
+                  onChange={(e) => set("start_date", e.target.value)}
+                  className="w-full border border-border-strong rounded-md px-3 py-2 text-sm bg-surface focus:outline-none focus:ring-2 focus:ring-brand/40"
+                />
+              </label>
+            )}
             <div>
               <span className="block text-sm font-medium text-fg mb-1">
                 Due date <span className="text-fg-dim font-normal">(optional)</span>
@@ -642,16 +687,39 @@ export default function NewTicket() {
                 />
               </div>
             </div>
-            <label className="flex items-center gap-2 text-sm text-fg sm:pb-2">
-              <input
-                type="checkbox"
-                checked={form.assign_to_me}
-                onChange={(e) => set("assign_to_me", e.target.checked)}
-                className="h-4 w-4 rounded border-border-strong"
-              />
-              Assign to me
-            </label>
+            {!canFileOnBehalf && (
+              <label className="flex items-center gap-2 text-sm text-fg sm:pb-2">
+                <input
+                  type="checkbox"
+                  checked={form.assign_to_me}
+                  onChange={(e) => set("assign_to_me", e.target.checked)}
+                  className="h-4 w-4 rounded border-border-strong"
+                />
+                Assign to me
+              </label>
+            )}
           </div>
+        )}
+
+        {canFileOnBehalf && form.project_id && (
+          <label className="block">
+            <span className="block text-sm font-medium text-fg mb-1">
+              Assignee <span className="text-fg-dim font-normal">(optional — otherwise assignment rules decide)</span>
+            </span>
+            <select
+              value={form.assignee_id}
+              onChange={(e) => set("assignee_id", e.target.value)}
+              className="w-full border border-border-strong rounded-md px-3 py-2 text-sm bg-surface focus:outline-none focus:ring-2 focus:ring-brand/40"
+            >
+              <option value="">Unassigned</option>
+              {assignees.some((a) => a.id === user?.id) && (
+                <option value={user.id}>Me ({user?.displayName || user?.email})</option>
+              )}
+              {assignees.filter((a) => a.id !== user?.id).map((a) => (
+                <option key={a.id} value={a.id}>{a.display_name || a.email}</option>
+              ))}
+            </select>
+          </label>
         )}
 
         {hasExternalVendor && (

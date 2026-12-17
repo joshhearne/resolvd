@@ -21,7 +21,8 @@ const { getMode, buildWritePatch, decryptRow, decryptRows } = require('../servic
 const blindIndex = require('../services/blindIndex');
 const { logSupportRead } = require('../middleware/supportAccess');
 const { sendVendorEmail } = require('../services/vendorOutbound');
-const { auditLog, systemComment, isProjectHandler } = require('../services/ticketHelpers');
+const { auditLog, systemComment, isProjectHandler, isProjectManager, isAssignable } = require('../services/ticketHelpers');
+const deps = require('../services/dependencies');
 const vendorSupport = require('../services/vendorSupport');
 const ticketCustomFields = require('../services/ticketCustomFields');
 const { getTicketScope, scopeClause, canViewTicket } = require('../services/ticketVisibility');
@@ -384,7 +385,7 @@ router.get('/', requireAuth, async (req, res) => {
 router.post('/', requireAuth, requireRole('Admin', 'Manager', 'Tech', 'Submitter'), async (req, res) => {
   try {
     const user = req.session.user;
-    const { project_id, title, description, impact = 2, urgency = 2, external_ticket_ref, assigned_to, contact_ids, submitted_by, form_id, custom_fields, follower_ids, exclude_follower_ids, source, due_at } = req.body;
+    const { project_id, title, description, impact = 2, urgency = 2, external_ticket_ref, assigned_to, contact_ids, submitted_by, form_id, custom_fields, follower_ids, exclude_follower_ids, source, due_at, start_at } = req.body;
 
     if (!project_id) return res.status(400).json({ error: 'project_id required' });
     if (!title) return res.status(400).json({ error: 'Title required' });
@@ -405,6 +406,16 @@ router.post('/', requireAuth, requireRole('Admin', 'Manager', 'Tech', 'Submitter
       if (isNaN(d.getTime())) return res.status(400).json({ error: 'due_at must be a date/time' });
       ticketDueAt = d.toISOString();
     }
+    // Planned start (project management): agent-set, any date.
+    let ticketStartAt = null;
+    if (isAgentFiler && start_at != null && start_at !== '') {
+      const d = new Date(start_at);
+      if (isNaN(d.getTime())) return res.status(400).json({ error: 'start_at must be a date/time' });
+      ticketStartAt = d.toISOString();
+    }
+    if (ticketStartAt && ticketDueAt && ticketStartAt > ticketDueAt) {
+      return res.status(400).json({ error: 'The start date is after the due date' });
+    }
 
     // Verify project exists and is active
     const proj = await pool.query(
@@ -418,6 +429,20 @@ router.post('/', requireAuth, requireRole('Admin', 'Manager', 'Tech', 'Submitter
     // committed priority + project_id.
     let effectiveAssignee = assigned_to ? Number(assigned_to) : null;
     const projectDefaultAssigneeId = proj.rows[0].default_assignee_id || null;
+    const canManage = await isProjectManager(pool, { userId: user.id, role: user.role, projectId: Number(project_id) });
+    if (effectiveAssignee) {
+      // Agents may take a ticket themselves; picking someone else is for
+      // the project's Admins / Managers.
+      if (!Number.isInteger(effectiveAssignee) || effectiveAssignee <= 0) {
+        return res.status(400).json({ error: 'assigned_to must be a user id' });
+      }
+      if (effectiveAssignee === user.id ? !isAgentFiler && !canManage : !canManage) {
+        return res.status(403).json({ error: 'Only project Admins and Managers can choose the assignee' });
+      }
+      if (!(await isAssignable(pool, { userId: effectiveAssignee, projectId: Number(project_id) }))) {
+        return res.status(400).json({ error: 'That person can\'t be assigned tickets in this project' });
+      }
+    }
 
     // Non-admins must be project members
     if (user.role !== 'Admin') {
@@ -463,15 +488,17 @@ router.post('/', requireAuth, requireRole('Admin', 'Manager', 'Tech', 'Submitter
     const urg = Number(urgency);
     const computed = computePriority(imp, urg);
 
-    // Submit-on-behalf: Admin/Manager may set submitted_by to any active
-    // user. Submitters always file under themselves.
+    // Submit-on-behalf: the project's Admins / Managers may file for an
+    // active member of the project. Everyone else files under themselves.
     let effectiveSubmitterId = user.id;
-    if (submitted_by && ['Admin', 'Manager'].includes(user.role)) {
+    if (submitted_by && Number(submitted_by) !== user.id && canManage) {
       const targetUser = await pool.query(
-        `SELECT id FROM users WHERE id = $1 AND status = 'active'`,
-        [Number(submitted_by)]
+        `SELECT u.id FROM users u
+           JOIN project_members pm ON pm.user_id = u.id AND pm.project_id = $2
+          WHERE u.id = $1 AND u.status = 'active'`,
+        [Number(submitted_by), Number(project_id)]
       );
-      if (!targetUser.rows[0]) return res.status(400).json({ error: 'submitted_by user not found or inactive' });
+      if (!targetUser.rows[0]) return res.status(400).json({ error: 'The submitter must be an active member of this project' });
       effectiveSubmitterId = targetUser.rows[0].id;
     }
 
@@ -537,7 +564,7 @@ router.post('/', requireAuth, requireRole('Admin', 'Manager', 'Tech', 'Submitter
       const mode = await getMode(client);
       const baseCols = ['project_id', 'internal_ref', 'submitted_by', 'assigned_to',
         'impact', 'urgency', 'computed_priority', 'effective_priority', 'external_ticket_ref',
-        'title_blind_idx', 'form_id', 'source', 'created_by', 'due_at'];
+        'title_blind_idx', 'form_id', 'source', 'created_by', 'due_at', 'start_at'];
       const baseValues = [
         Number(project_id), internalRef, effectiveSubmitterId,
         effectiveAssignee || null,
@@ -545,7 +572,7 @@ router.post('/', requireAuth, requireRole('Admin', 'Manager', 'Tech', 'Submitter
         external_ticket_ref || null,
         mode === 'standard' ? blindIndex.buildIndex(title) : null,
         formId,
-        ticketSource, user.id, ticketDueAt,
+        ticketSource, user.id, ticketDueAt, ticketStartAt,
       ];
       const cols = [...baseCols, ...sensitivePatch.cols];
       const values = [...baseValues, ...sensitivePatch.values];
@@ -847,6 +874,7 @@ router.get('/:id', requireAuth, async (req, res) => {
     const result = await pool.query(`
       SELECT t.*,
         proj.name as project_name, proj.prefix as project_prefix, proj.has_external_vendor as project_has_external_vendor,
+        proj.project_management as project_management,
         sub.display_name as submitted_by_name, sub.email as submitted_by_email,
         asgn.display_name as assigned_to_name,
         bt.internal_ref as blocking_ticket_ref, bt.title as blocking_ticket_title, bt.title_enc as blocking_ticket_title_enc, bt.internal_status as blocking_ticket_status,
@@ -1082,6 +1110,93 @@ router.post('/:id/recompute-fields', numericId, requireAuth, requireRole('Admin'
 });
 
 // PATCH /api/tickets/:id
+// ── Dependencies (project management) ───────────────────────────────
+
+async function notifyUnblocked(ticket, actor) {
+  const statuses = await deps.statusMap(pool);
+  if (!deps.isComplete(statuses.get(ticket.internal_status))) return;
+  const ready = await deps.newlyUnblocked(pool, ticket.id);
+  const fanout = require('../services/notificationFanout');
+  for (const t of ready) {
+    if (!t.assigned_to || t.assigned_to === actor.id) continue;
+    const u = await fanout.getUserById(t.assigned_to);
+    if (!u) continue;
+    const title = `${t.ref} can start: ${ticket.internal_ref} is done`;
+    await fanout.dispatchPerRecipient({
+      user: u, eventType: 'status_change', ticketId: t.id, ticketRef: t.ref,
+      payload: { ticket_id: t.id, ticket_ref: t.ref, ticket_title: t.title },
+      inApp: { title, body: t.title || null },
+      push: { title, body: t.title || '', url: `/tickets/${t.id}`, tag: `unblocked-${t.id}` },
+    });
+  }
+}
+
+// GET /api/tickets/:id/dependencies → { blocked_by, blocking, can_edit }
+router.get('/:id/dependencies', numericId, requireAuth, async (req, res) => {
+  try {
+    const t = await pool.query('SELECT id, project_id FROM tickets WHERE id = $1', [req.params.id]);
+    if (!t.rows[0]) return res.status(404).json({ error: 'Ticket not found' });
+    const user = req.session.user;
+    const list = await deps.listFor(pool, t.rows[0].id);
+    // Linked tickets the caller can't see show as a ref only.
+    for (const side of ['blocked_by', 'blocking']) {
+      for (const d of list[side]) {
+        if (!(await canViewTicket(user, d.id))) Object.assign(d, { title: null, assignee_name: null, hidden: true });
+      }
+    }
+    const canEdit = await isProjectManager(pool, { userId: user.id, role: user.role, projectId: t.rows[0].project_id });
+    res.json({ ...list, can_edit: canEdit });
+  } catch (err) {
+    console.error('dependencies list:', err);
+    res.status(500).json({ error: 'Database error' });
+  }
+});
+
+// POST /api/tickets/:id/dependencies { blocked_by: "<ref|id>" } or { blocking: "<ref|id>" }
+router.post('/:id/dependencies', numericId, requireAuth, async (req, res) => {
+  try {
+    const user = req.session.user;
+    const here = await deps.findTicket(pool, req.params.id);
+    if (!here) return res.status(404).json({ error: 'Ticket not found' });
+    if (!(await isProjectManager(pool, { userId: user.id, role: user.role, projectId: here.project_id }))) {
+      return res.status(403).json({ error: 'Only project Admins and Managers can change dependencies' });
+    }
+    const side = req.body?.blocked_by !== undefined ? 'blocked_by' : req.body?.blocking !== undefined ? 'blocking' : null;
+    if (!side) return res.status(400).json({ error: 'Give blocked_by or blocking' });
+    const other = await deps.findTicket(pool, req.body[side]);
+    if (!other || !(await canViewTicket(user, other.id))) return res.status(404).json({ error: `No ticket ${req.body[side]}` });
+    await transaction((client) => deps.addDependency(client, side === 'blocked_by'
+      ? { blocker: other, blocked: here, userId: user.id }
+      : { blocker: here, blocked: other, userId: user.id }));
+    res.status(201).json(await deps.listFor(pool, here.id));
+  } catch (err) {
+    if (err.httpStatus) return res.status(err.httpStatus).json({ error: err.message });
+    if (err.code === '23505') return res.status(409).json({ error: 'Those tickets are already linked' });
+    console.error('dependency add:', err);
+    res.status(500).json({ error: 'Database error' });
+  }
+});
+
+// DELETE /api/tickets/:id/dependencies/:depId
+router.delete('/:id/dependencies/:depId', numericId, requireAuth, async (req, res) => {
+  try {
+    const user = req.session.user;
+    const here = await deps.findTicket(pool, req.params.id);
+    if (!here) return res.status(404).json({ error: 'Ticket not found' });
+    if (!(await isProjectManager(pool, { userId: user.id, role: user.role, projectId: here.project_id }))) {
+      return res.status(403).json({ error: 'Only project Admins and Managers can change dependencies' });
+    }
+    const ok = await transaction((client) => deps.removeDependency(client, {
+      dependencyId: Number(req.params.depId), ticketId: here.id, userId: user.id,
+    }));
+    if (!ok) return res.status(404).json({ error: 'Dependency not found' });
+    res.json(await deps.listFor(pool, here.id));
+  } catch (err) {
+    console.error('dependency remove:', err);
+    res.status(500).json({ error: 'Database error' });
+  }
+});
+
 router.patch('/:id', requireAuth, async (req, res) => {
   try {
     const user = req.session.user;
@@ -1227,6 +1342,8 @@ router.patch('/:id', requireAuth, async (req, res) => {
         }
         const old = ticket.internal_status;
         const nextStatus = body.internal_status;
+        // Dependencies: work can't start while a blocker is incomplete.
+        if (nextStatus !== old) await deps.assertCanStart(client, ticket.id, nextStatus);
         updates.internal_status = nextStatus;
         await auditLog(client, {
           ticketId: ticket.id, userId: user.id,
@@ -1425,6 +1542,26 @@ router.patch('/:id', requireAuth, async (req, res) => {
           await auditLog(client, { ticketId: ticket.id, userId: user.id, action: 'due_date_change', oldValue: prev, newValue: next });
         }
       }
+      if (isAdmin && body.start_at !== undefined) {
+        let next = null;
+        if (body.start_at !== null && body.start_at !== '') {
+          const d = new Date(body.start_at);
+          if (isNaN(d.getTime())) throw Object.assign(new Error('start_at must be a date/time'), { httpStatus: 400 });
+          next = d.toISOString();
+        }
+        const prev = ticket.start_at ? new Date(ticket.start_at).toISOString() : null;
+        if (prev !== next) {
+          updates.start_at = next;
+          await auditLog(client, { ticketId: ticket.id, userId: user.id, action: 'start_date_change', oldValue: prev, newValue: next });
+        }
+      }
+      {
+        const start = updates.start_at !== undefined ? updates.start_at : (ticket.start_at ? new Date(ticket.start_at).toISOString() : null);
+        const due = updates.due_at !== undefined ? updates.due_at : (ticket.due_at ? new Date(ticket.due_at).toISOString() : null);
+        if ((updates.start_at !== undefined || updates.due_at !== undefined) && start && due && start > due) {
+          throw Object.assign(new Error('The start date is after the due date'), { httpStatus: 400 });
+        }
+      }
       if (isAdmin && body.source !== undefined && body.source !== ticket.source) {
         if (!isSource(body.source)) throw Object.assign(new Error('invalid source'), { httpStatus: 400 });
         updates.source = body.source;
@@ -1496,6 +1633,7 @@ router.patch('/:id', requireAuth, async (req, res) => {
         SELECT t.*,
           proj.name as project_name, proj.prefix as project_prefix,
           proj.has_external_vendor as project_has_external_vendor,
+          proj.project_management as project_management,
           sub.display_name as submitted_by_name,
           asgn.display_name as assigned_to_name,
           bt.internal_ref as blocking_ticket_ref, bt.title as blocking_ticket_title,
@@ -1532,6 +1670,12 @@ router.patch('/:id', requireAuth, async (req, res) => {
       await require('../services/timeTracking')
         .startTimer({ userId: user.id, ticketId: ticket.id, auto: true, trigger: 'take' })
         .catch((err) => console.error('time tracking auto-start on take:', err.message));
+    }
+
+    // A ticket that just completed may free the tickets waiting on it:
+    // tell their assignees they can start.
+    if (updated.internal_status !== ticket.internal_status) {
+      notifyUnblocked(updated, user).catch((err) => console.error('dependency unblock notify:', err.message));
     }
 
     // Post-commit, best-effort directory enrichment for an email-only
@@ -1722,6 +1866,12 @@ router.post('/bulk', requireAuth, requireRole('Admin'), async (req, res) => {
           if (newStatus && newStatus !== ticket.internal_status) {
             if (ticket.followup_at) {
               return { ok: false, reason: 'follow_up_pending' };
+            }
+            try {
+              await deps.assertCanStart(client, ticket.id, newStatus);
+            } catch (e) {
+              if (e.httpStatus === 409) return { ok: false, reason: 'blocked_by_dependency' };
+              throw e;
             }
             const old = ticket.internal_status;
             updates.internal_status = newStatus;
