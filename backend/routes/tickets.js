@@ -24,6 +24,7 @@ const { sendVendorEmail } = require('../services/vendorOutbound');
 const { auditLog, systemComment, isProjectHandler, isProjectManager, isAssignable } = require('../services/ticketHelpers');
 const deps = require('../services/dependencies');
 const schedule = require('../services/schedule');
+const projectStatuses = require('../services/projectStatuses');
 const matrix = require('../services/priorityMatrix');
 const vendorSupport = require('../services/vendorSupport');
 const ticketCustomFields = require('../services/ticketCustomFields');
@@ -955,6 +956,13 @@ router.get('/:id', requireAuth, async (req, res) => {
     // values are revealed only to internal handlers; everyone else sees a mask.
     const reveal = ['Admin', 'Manager', 'Tech'].includes(req.session.user.role);
     result.rows[0].custom_fields = await ticketCustomFields.readValues(pool, result.rows[0].id, { reveal });
+    // Project settings the ticket page needs: statuses the project turned
+    // off, and whether this user manages the project (priority on planned work).
+    const off = await projectStatuses.disabledFor(pool, result.rows[0].project_id);
+    result.rows[0].project_disabled_statuses = { internal: [...off.internal], external: [...off.external] };
+    result.rows[0].can_manage_project = await isProjectManager(pool, {
+      userId: req.session.user.id, role: req.session.user.role, projectId: result.rows[0].project_id,
+    });
     res.json(result.rows[0]);
   } catch (err) {
     console.error(err);
@@ -1363,6 +1371,10 @@ router.patch('/:id', requireAuth, async (req, res) => {
     // status moves into body so they run through the same paths (audit,
     // SLA, timers, notifications) as an admin-picked status.
     const body = { ...(req.body || {}) };
+    // Statuses the person picked (before any auto-advance), checked against
+    // the project's turned-off statuses.
+    const pickedInternal = req.body?.internal_status;
+    const pickedExternal = req.body?.external_status;
     let autoAdvance = null;
     let enrichSubmitterId = null;
     let scheduleMoved = [];
@@ -1463,6 +1475,29 @@ router.patch('/:id', requireAuth, async (req, res) => {
         // enrichment's UPDATE users (entra_oid) on another connection
         // waits on it forever, while this transaction waits on it.
         if (!targetUser.rows[0].display_name) enrichSubmitterId = targetId;
+      }
+
+      // On a planned (project management) project, only project Admins and
+      // Managers change priority. Values equal to the current ones pass.
+      {
+        const num = (v) => (v === null || v === '' || v === undefined ? null : Number(v));
+        const changes = (body.impact !== undefined && num(body.impact) !== ticket.impact)
+          || (body.urgency !== undefined && num(body.urgency) !== ticket.urgency)
+          || (body.impact_level !== undefined && num(body.impact_level) !== (ticket.impact_level ?? matrix.legacyToLevel(ticket.impact)))
+          || (body.urgency_level !== undefined && num(body.urgency_level) !== (ticket.urgency_level ?? matrix.legacyToLevel(ticket.urgency)))
+          || (body.priority_override !== undefined && num(body.priority_override) !== (ticket.priority_override ?? null));
+        if (changes) {
+          const pm = (await client.query('SELECT project_management FROM projects WHERE id = $1', [ticket.project_id])).rows[0];
+          if (pm?.project_management && !(await isProjectManager(client, { userId: user.id, role: user.role, projectId: ticket.project_id }))) {
+            throw Object.assign(new Error('Only project Admins and Managers can change priority on a planned project'), { httpStatus: 403 });
+          }
+        }
+      }
+      if (pickedInternal !== undefined && pickedInternal !== ticket.internal_status) {
+        await projectStatuses.assertAllowed(client, ticket.project_id, 'internal', pickedInternal);
+      }
+      if (pickedExternal !== undefined && pickedExternal !== ticket.external_status) {
+        await projectStatuses.assertAllowed(client, ticket.project_id, 'external', pickedExternal);
       }
 
       let imp = ticket.impact, urg = ticket.urgency;
@@ -2090,6 +2125,9 @@ router.post('/bulk', requireAuth, requireRole('Admin'), async (req, res) => {
           if (newStatus && newStatus !== ticket.internal_status) {
             if (ticket.followup_at) {
               return { ok: false, reason: 'follow_up_pending' };
+            }
+            if (!(await projectStatuses.isAllowed(client, ticket.project_id, 'internal', newStatus))) {
+              return { ok: false, reason: 'status_off_for_project' };
             }
             try {
               await deps.assertCanStart(client, ticket.id, newStatus);

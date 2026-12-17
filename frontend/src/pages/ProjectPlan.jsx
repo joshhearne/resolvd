@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
 import toast from "react-hot-toast";
 import { api } from "../utils/api";
 import { useAuth } from "../context/AuthContext";
 import PageShell from "../components/PageShell";
+import { formatEstimate } from "../components/PrioritySliders";
 
 // Project plan: a board (Kanban by internal status) and a timeline
 // (Gantt bars from start to due date, with dependency arrows) for a
@@ -178,7 +179,7 @@ export default function ProjectPlan() {
         </>
       ) : (
         <>
-          <Timeline plan={plan} derived={derived} />
+          <Timeline plan={plan} derived={derived} canEdit={!!plan.can_manage} onChanged={load} />
           <LinkedList items={derived.linked} />
         </>
       )}
@@ -327,8 +328,16 @@ const ROW_H = 34;
 const LABEL_W = 240;
 const HEADER_H = 40;
 
-function Timeline({ plan, derived }) {
+function shiftDays(iso, days) {
+  return new Date(new Date(iso).getTime() + days * DAY).toISOString();
+}
+
+function Timeline({ plan, derived, canEdit, onChanged }) {
+  const navigate = useNavigate();
   const [zoom, setZoom] = useState("week");
+  // Bar being dragged: mode "move" shifts the dates, "end" moves the due date.
+  const [drag, setDrag] = useState(null); // { id, mode, x0, dx }
+  const [busyId, setBusyId] = useState(null);
   const dayW = ZOOMS[zoom];
   const statusColor = useMemo(() => new Map(plan.statuses.map((s) => [s.name, s.color])), [plan.statuses]);
 
@@ -392,8 +401,75 @@ function Timeline({ plan, derived }) {
       return { id: e.id, d, late };
     });
 
+  // Save a date change. Moving shifts the start (the server keeps the
+  // time needed, so the due date follows); "end" moves only the due date.
+  // Tickets waiting on this one are pushed back if they'd now start early.
+  async function commit(t, mode, days) {
+    if (!days) return;
+    let body;
+    if (mode === "move") {
+      body = t.start_at ? { start_at: shiftDays(t.start_at, days) } : { due_at: shiftDays(t.due_at, days) };
+    } else {
+      const due = shiftDays(t.due_at || t.start_at, days);
+      if (t.start_at && new Date(due) < startOfDay(t.start_at)) {
+        toast.error("The due date can't be before the start");
+        return;
+      }
+      body = { due_at: due };
+    }
+    setBusyId(t.id);
+    try {
+      const r = await api.patch(`/api/tickets/${t.id}`, body);
+      const moved = r.schedule_moved || [];
+      toast.success(
+        `${t.ref}: ${r.start_at ? `starts ${fmtDate(r.start_at)}, ` : ""}due ${fmtDate(r.due_at)}` +
+          (moved.length ? `. Pushed back ${moved.map((m) => m.ref).join(", ")}` : ""),
+        { duration: moved.length ? 6000 : 3000 },
+      );
+      await onChanged();
+    } catch (e) {
+      toast.error(e.message);
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  const editable = (t) => canEdit && !t.complete && busyId !== t.id;
+  function onPointerDown(e, t, mode) {
+    if (!editable(t) || e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    setDrag({ id: t.id, mode, x0: e.clientX, dx: 0 });
+  }
+  function onPointerMove(e) {
+    if (!drag) return;
+    const dx = e.clientX - drag.x0;
+    setDrag((d) => (d ? { ...d, dx } : d));
+  }
+  function onPointerUp(e, t) {
+    if (!drag || drag.id !== t.id) return;
+    e.stopPropagation();
+    const { mode, dx } = drag;
+    setDrag(null);
+    if (mode === "move" && Math.abs(dx) < 4) { navigate(`/tickets/${t.id}`); return; }
+    commit(t, mode, Math.round(dx / dayW));
+  }
+  function onKeyDown(e, t) {
+    if (e.key === "Enter") { navigate(`/tickets/${t.id}`); return; }
+    if (!editable(t) || (e.key !== "ArrowLeft" && e.key !== "ArrowRight")) return;
+    e.preventDefault();
+    commit(t, e.shiftKey ? "end" : "move", e.key === "ArrowRight" ? 1 : -1);
+  }
+
   return (
     <div className="space-y-3">
+      {canEdit && (
+        <p className="text-[11px] text-fg-muted">
+          Drag a bar to move its dates, or drag its right edge to change the due date (keyboard: arrow keys move a
+          day, Shift+arrow moves the due date). Moving keeps the time needed, and work waiting on it is pushed back.
+        </p>
+      )}
       <div className="flex items-center gap-2 text-xs">
         <span className="text-fg-muted">Zoom</span>
         {Object.keys(ZOOMS).map((z) => (
@@ -444,18 +520,50 @@ function Timeline({ plan, derived }) {
               {scheduled.map(({ t, s, e }, i) => {
                 const blocked = (derived.blockedBy.get(t.id) || []).length > 0;
                 const color = statusColor.get(t.status) || "#888888";
-                const left = x(s);
-                const w = Math.max(dayW, x(e) - left + dayW);
+                const est = formatEstimate(t.estimate_value, t.estimate_unit || "days");
+                const snap = drag && drag.id === t.id ? Math.round(drag.dx / dayW) : 0;
+                const left = x(s) + (drag?.mode === "move" ? snap * dayW : 0);
+                const w = Math.max(dayW, x(e) - x(s) + dayW + (drag?.mode === "end" ? snap * dayW : 0));
+                const tip = `${t.ref} · ${t.status}${t.start_at ? ` · starts ${fmtDate(t.start_at)}` : ""}${t.due_at ? ` · due ${fmtDate(t.due_at)}` : ""}${est ? ` · needs ${est}` : ""}${blocked ? ` · blocked by ${derived.blockedBy.get(t.id).join(", ")}` : ""}`;
+                const cls = `absolute flex items-center overflow-hidden rounded px-1.5 text-[10px] font-medium text-white ${t.complete ? "opacity-50" : ""} ${blocked ? "ring-2 ring-amber-400" : ""}`;
+                const style = { left, width: w, top: i * ROW_H + 7, height: ROW_H - 14, backgroundColor: color };
+                const label = w > 60 && (
+                  <span className="truncate">
+                    {t.assignee_name || t.status}
+                    {est && w > 120 && <span className="opacity-80"> · {est.replace(" business", "")}</span>}
+                  </span>
+                );
+                if (!editable(t) && busyId !== t.id) {
+                  return (
+                    <Link key={t.id} to={`/tickets/${t.id}`} title={tip} className={cls} style={style}>
+                      {label}
+                    </Link>
+                  );
+                }
                 return (
-                  <Link
+                  <div
                     key={t.id}
-                    to={`/tickets/${t.id}`}
-                    title={`${t.ref} · ${t.status}${t.start_at ? ` · starts ${fmtDate(t.start_at)}` : ""}${t.due_at ? ` · due ${fmtDate(t.due_at)}` : ""}${blocked ? ` · blocked by ${derived.blockedBy.get(t.id).join(", ")}` : ""}`}
-                    className={`absolute flex items-center overflow-hidden rounded px-1.5 text-[10px] font-medium text-white ${t.complete ? "opacity-50" : ""} ${blocked ? "ring-2 ring-amber-400" : ""}`}
-                    style={{ left, width: w, top: i * ROW_H + 7, height: ROW_H - 14, backgroundColor: color }}
+                    role="button"
+                    tabIndex={0}
+                    title={tip}
+                    aria-label={`${tip}. Arrow keys move it a day, Shift+arrow moves the due date, Enter opens it.`}
+                    className={`${cls} touch-none select-none ${busyId === t.id ? "opacity-60" : "cursor-grab"} ${snap ? "ring-2 ring-brand" : ""} focus:outline-none focus-visible:ring-2 focus-visible:ring-brand`}
+                    style={style}
+                    onPointerDown={(ev) => onPointerDown(ev, t, "move")}
+                    onPointerMove={onPointerMove}
+                    onPointerUp={(ev) => onPointerUp(ev, t)}
+                    onPointerCancel={() => setDrag(null)}
+                    onKeyDown={(ev) => onKeyDown(ev, t)}
                   >
-                    {w > 60 && <span className="truncate">{t.assignee_name || t.status}</span>}
-                  </Link>
+                    {label}
+                    <span
+                      aria-hidden="true"
+                      className="absolute right-0 top-0 h-full w-2 cursor-ew-resize bg-white/30"
+                      onPointerDown={(ev) => onPointerDown(ev, t, "end")}
+                      onPointerMove={onPointerMove}
+                      onPointerUp={(ev) => onPointerUp(ev, t)}
+                    />
+                  </div>
                 );
               })}
               <svg className="pointer-events-none absolute inset-0" width={width} height={height} aria-hidden="true">

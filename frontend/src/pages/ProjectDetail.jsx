@@ -4,6 +4,7 @@ import toast from "react-hot-toast";
 import { api } from "../utils/api";
 import { useAuth } from "../context/AuthContext";
 import { useBranding } from "../context/BrandingContext";
+import { useStatuses } from "../context/StatusesContext";
 import PageShell from "../components/PageShell";
 import AiRewriteButton from "../components/AiRewriteButton";
 
@@ -114,6 +115,7 @@ export default function ProjectDetail() {
           private_tickets: proj.private_tickets === true,
           project_management: proj.project_management === true,
           estimate_default_unit: proj.estimate_default_unit || "",
+          disabled_status_ids: proj.disabled_status_ids || [],
         });
         api.get('/api/companies').then(setCompanies).catch(() => setCompanies([]));
         setAllUsers(users);
@@ -153,6 +155,7 @@ export default function ProjectDetail() {
         private_tickets: editForm.private_tickets,
         project_management: editForm.project_management,
         estimate_default_unit: editForm.estimate_default_unit || null,
+        ...(user?.role === "Admin" ? { disabled_status_ids: editForm.disabled_status_ids } : {}),
       });
       setProject((p) => ({ ...p, ...updated }));
       setEditing(false);
@@ -527,6 +530,14 @@ export default function ProjectDetail() {
                 )}
               </div>
             </div>
+            {user?.role === "Admin" && (
+              <ProjectStatusesField
+                disabledIds={editForm.disabled_status_ids || []}
+                usage={project.status_usage || []}
+                hasVendor={editForm.has_external_vendor}
+                onChange={(ids) => setEditForm((f) => ({ ...f, disabled_status_ids: ids }))}
+              />
+            )}
             <div className="flex items-start gap-2">
               <input
                 type="checkbox"
@@ -1189,6 +1200,85 @@ function DeleteProjectCard({ project, onDeleted }) {
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+// Admin: turn off statuses this project doesn't use. Starting statuses stay
+// on; external statuses only matter when the project uses an external vendor.
+function ProjectStatusesField({ disabledIds, usage, hasVendor, onChange }) {
+  const { internal = [], external = [] } = useStatuses();
+  const off = new Set(disabledIds);
+  const countFor = (kind, name) => usage.find((u) => u.kind === kind && u.name === name)?.n || 0;
+  const toggle = (id, on) => {
+    const next = new Set(off);
+    if (on) next.delete(id); else next.add(id);
+    onChange([...next]);
+  };
+  const group = (kind, title, list) => {
+    const terminals = list.filter((s) => s.is_terminal);
+    return (
+      <fieldset className="min-w-0">
+        <legend className="text-xs font-semibold uppercase tracking-wide text-fg-dim">{title}</legend>
+        <ul className="mt-1.5 space-y-1">
+          {list.map((s) => {
+            const on = !off.has(s.id);
+            const n = countFor(kind, s.name);
+            // Last closing status left on can't be turned off.
+            const lastClosing = s.is_terminal && on && terminals.filter((t) => !off.has(t.id)).length === 1;
+            const locked = s.is_initial || lastClosing;
+            return (
+              <li key={s.id} className="flex flex-wrap items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  id={`status_on_${s.id}`}
+                  checked={on}
+                  disabled={locked}
+                  onChange={(e) => toggle(s.id, e.target.checked)}
+                  className="h-4 w-4 rounded border-border-strong text-brand focus:ring-brand/40 disabled:opacity-60"
+                />
+                <label htmlFor={`status_on_${s.id}`} className={on ? "text-fg" : "text-fg-dim line-through"}>
+                  <span className="mr-1.5 inline-block h-2 w-2 rounded-full align-middle" style={{ background: s.color }} />
+                  {s.name}
+                </label>
+                {s.is_initial && <span className="text-[11px] text-fg-dim">starting status, always on</span>}
+                {!s.is_initial && lastClosing && <span className="text-[11px] text-fg-dim">last closing status, stays on</span>}
+                {!on && n > 0 && (
+                  <span className="text-[11px] text-amber-700 dark:text-amber-300">
+                    {n} ticket{n === 1 ? "" : "s"} still in it (they keep it until moved)
+                  </span>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      </fieldset>
+    );
+  };
+  return (
+    <div className="rounded-md border border-border p-3 space-y-3">
+      <div>
+        <p className="text-sm font-medium text-fg">Statuses used in this project</p>
+        <p className="text-[11px] text-fg-muted mt-0.5">
+          Untick statuses this project doesn&apos;t need. They&apos;re hidden from the status pickers, board and bulk
+          updates here, and can&apos;t be picked. Rules that move tickets on their own (reply handling, auto-close)
+          still use their configured statuses.
+        </p>
+      </div>
+      <div className="grid gap-4 sm:grid-cols-2">
+        {group("internal", "Internal", internal)}
+        {hasVendor ? (
+          group("external", "External vendor", external)
+        ) : (
+          <div>
+            <p className="text-xs font-semibold uppercase tracking-wide text-fg-dim">External vendor</p>
+            <p className="mt-1.5 text-xs text-fg-muted">
+              Off: this project doesn&apos;t use an external vendor, so external statuses aren&apos;t shown. Tick the
+              external vendor setting above to use them.
+            </p>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

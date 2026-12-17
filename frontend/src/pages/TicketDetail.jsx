@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState, useCallback } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo } from "react";
 import { createPortal } from "react-dom";
 import { Link, useParams, useNavigate, useLocation } from "react-router-dom";
 import toast from "react-hot-toast";
@@ -834,7 +834,8 @@ function EstimateField({ ticket, canEdit, saving, onSave, defaultUnit }) {
 
 // Priority & Scheduling (project-management projects): impact / urgency /
 // priority sliders, then the start date, due date and time needed.
-function PriorityScheduleCard({ ticket, canEdit, canOverride, saving, onSave, defaultUnit }) {
+function PriorityScheduleCard({ ticket, canEdit, canPrioritize, saving, onSave, defaultUnit }) {
+  const canOverride = canPrioritize;
   const fromTicket = () => ({
     impact_level: ticket.impact_level ?? legacyToLevel(ticket.impact),
     urgency_level: ticket.urgency_level ?? legacyToLevel(ticket.urgency),
@@ -858,9 +859,12 @@ function PriorityScheduleCard({ ticket, canEdit, canOverride, saving, onSave, de
         urgency={draft.urgency_level}
         override={draft.priority_override}
         canOverride={canOverride}
-        disabled={!canEdit}
+        disabled={!canPrioritize}
         onChange={(v) => setDraft((d) => ({ ...d, ...v }))}
       />
+      {!canPrioritize && (
+        <p className="text-[11px] text-fg-dim">Priority is set by the project&apos;s Admins and Managers.</p>
+      )}
       {dirty && (
         <div className="flex justify-end gap-2">
           <button onClick={() => setDraft(base)} className="btn-secondary btn btn-sm">Reset</button>
@@ -949,7 +953,7 @@ export default function TicketDetail() {
       new URLSearchParams(location.search).get("comment") ??
       null
   );
-  const statusCfg = useStatuses();
+  const statusCfgAll = useStatuses();
   // "isAdmin" here = elevated ticket handler. Tech is in this group
   // (internal IT staff). Variable name kept for blast-radius reasons.
   const isAdmin = ["Admin", "Manager", "Tech"].includes(user?.role);
@@ -957,6 +961,21 @@ export default function TicketDetail() {
   const canEdit = isAdmin || isSubmitter;
 
   const [ticket, setTicket] = useState(null);
+  // Project settings from the ticket GET (saves return the ticket without
+  // them): statuses the project turned off, and whether you manage it.
+  const [projectCfg, setProjectCfg] = useState(null);
+  // Status lists for pickers: the project's turned-off statuses drop out,
+  // except the one the ticket is in now.
+  const statusCfg = useMemo(() => {
+    const off = projectCfg?.disabled;
+    if (!off) return statusCfgAll;
+    const keep = (kind, current) => (s) => !(off[kind] || []).includes(s.name) || s.name === current;
+    return {
+      ...statusCfgAll,
+      internal: statusCfgAll.internal.filter(keep("internal", ticket?.internal_status)),
+      external: statusCfgAll.external.filter(keep("external", ticket?.external_status)),
+    };
+  }, [statusCfgAll, projectCfg, ticket?.internal_status, ticket?.external_status]);
   const [comments, setComments] = useState([]);
   const [auditLog, setAuditLog] = useState([]);
   const [attachments, setAttachments] = useState([]);
@@ -1135,6 +1154,7 @@ export default function TicketDetail() {
       api.get(`/api/tickets/${id}/comments`),
     ]).then(([t, c]) => {
       setTicket(t);
+      setProjectCfg({ disabled: t.project_disabled_statuses || null, canManage: !!t.can_manage_project });
       setComments(c);
       // Push into the TicketList "Recently opened" rail. Done here so
       // direct deep-links + ticket-detail nav populate history, not
@@ -3411,7 +3431,7 @@ export default function TicketDetail() {
             <PriorityScheduleCard
               ticket={ticket}
               canEdit={canEdit && isAdmin}
-              canOverride={isAdmin}
+              canPrioritize={!!projectCfg?.canManage}
               saving={saving}
               onSave={patch}
               defaultUnit={project?.estimate_default_unit || project?.org_estimate_default_unit || "days"}

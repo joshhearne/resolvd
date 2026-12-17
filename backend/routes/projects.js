@@ -6,6 +6,7 @@ const { getTicketScope, scopeClause } = require('../services/ticketVisibility');
 const { isProjectManager } = require('../services/ticketHelpers');
 const { decryptRows } = require('../services/fields');
 const deps = require('../services/dependencies');
+const projectStatuses = require('../services/projectStatuses');
 
 const router = express.Router();
 
@@ -124,6 +125,13 @@ router.get('/:id', requireAuth, async (req, res) => {
       effective_restrict_mentions: effectiveFlag(project.restrict_mentions_to_members, defaults.mentions),
       // Time needed: the project's unit, else the org default.
       org_estimate_default_unit: (await require('../services/timeTracking').getSettings()).estimate_default_unit || 'days',
+      // Tickets per status in this project, so turning one off can warn.
+      status_usage: (await pool.query(
+        `SELECT 'internal' AS kind, internal_status AS name, COUNT(*)::int AS n FROM tickets WHERE project_id = $1 GROUP BY internal_status
+         UNION ALL
+         SELECT 'external', external_status, COUNT(*)::int FROM tickets WHERE project_id = $1 AND external_status IS NOT NULL GROUP BY external_status`,
+        [req.params.id]
+      )).rows,
       defaults,
     });
   } catch (err) {
@@ -135,7 +143,7 @@ router.get('/:id', requireAuth, async (req, res) => {
 // PATCH /api/projects/:id — Admin only
 router.patch('/:id', requireAuth, requireRole('Admin', 'Manager'), async (req, res) => {
   try {
-    const { name, description, status, has_external_vendor, default_assignee_id, restrict_followers_to_members, restrict_mentions_to_members, auto_add_new_users, ai_context_md, ai_context_enabled, allow_asset_linking, asset_company_ids, private_tickets, project_management, estimate_default_unit } = req.body;
+    const { name, description, status, has_external_vendor, default_assignee_id, restrict_followers_to_members, restrict_mentions_to_members, auto_add_new_users, ai_context_md, ai_context_enabled, allow_asset_linking, asset_company_ids, private_tickets, project_management, estimate_default_unit, disabled_status_ids } = req.body;
     const updates = {};
     if (name !== undefined) updates.name = name.trim();
     if (description !== undefined) updates.description = description?.trim() || null;
@@ -181,6 +189,16 @@ router.patch('/:id', requireAuth, requireRole('Admin', 'Manager'), async (req, r
         return res.status(400).json({ error: 'estimate_default_unit must be minutes, hours, days or empty' });
       }
       updates.estimate_default_unit = estimate_default_unit || null;
+    }
+    // Statuses the project doesn't use. Admin only.
+    if (disabled_status_ids !== undefined) {
+      if (req.session.user.role !== 'Admin') return res.status(403).json({ error: 'Only Admins can change a project\'s statuses' });
+      try {
+        updates.disabled_status_ids = await projectStatuses.cleanDisabledIds(pool, disabled_status_ids);
+      } catch (e) {
+        if (e.httpStatus) return res.status(e.httpStatus).json({ error: e.message });
+        throw e;
+      }
     }
     if (allow_asset_linking !== undefined) {
       updates.allow_asset_linking = allow_asset_linking !== false && allow_asset_linking !== 'false';
@@ -314,7 +332,7 @@ router.get('/:id/plan', requireAuth, async (req, res) => {
     const tr = await pool.query(
       `SELECT t.id, t.internal_ref, t.title, t.title_enc, t.internal_status, t.effective_priority,
               t.assigned_to, u.display_name AS assignee_name,
-              t.start_at, t.due_at, t.created_at, t.resolved_at
+              t.start_at, t.due_at, t.created_at, t.resolved_at, t.estimate_value, t.estimate_unit
          FROM tickets t LEFT JOIN users u ON u.id = t.assigned_to
         WHERE t.project_id = $1 AND ${c.sql} ${own}
         ORDER BY COALESCE(t.start_at, t.created_at), t.id
@@ -332,6 +350,8 @@ router.get('/:id/plan', requireAuth, async (req, res) => {
         status: t.internal_status, priority: t.effective_priority,
         complete: deps.isComplete(s),
         assigned_to: t.assigned_to, assignee_name: t.assignee_name || null,
+        estimate_value: t.estimate_value == null ? null : Number(t.estimate_value),
+        estimate_unit: t.estimate_unit || null,
         start_at: t.start_at, due_at: t.due_at, created_at: t.created_at, resolved_at: t.resolved_at,
       };
     });
@@ -353,7 +373,11 @@ router.get('/:id/plan', requireAuth, async (req, res) => {
       id: t.id, ref: t.internal_ref, anonymized: true,
       complete: deps.isComplete(statuses.get(t.internal_status)),
     }));
+    // Statuses the project turned off drop out unless a ticket is still in one.
+    const off = await projectStatuses.disabledFor(pool, req.params.id);
+    const inUse = new Set(tickets.map((t) => t.status));
     const statusList = [...statuses.values()]
+      .filter((s) => !off.internal.has(s.name) || inUse.has(s.name))
       .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0))
       .map((s) => ({
         name: s.name, color: s.color, is_initial: !!s.is_initial,
