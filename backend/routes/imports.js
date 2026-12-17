@@ -4,7 +4,9 @@
 //   GET  /api/imports/:kind/export.csv   current data in the import format
 //   POST /api/imports/:kind              { csv, apply } — preview (apply false)
 //                                        or apply (all-or-nothing)
-//   kind = locations | users
+//   kind = locations | users | tickets
+//   tickets also takes { options: { mode, project_id, numbering, start,
+//   start_by_project } } — see services/ticketImport.js.
 //
 // File rules (shown on the page too):
 //  - The header row names the columns; order doesn't matter, and a column
@@ -25,6 +27,7 @@ const { requireAuth, requireRole } = require('../middleware/auth');
 const { decryptRows, buildWritePatch } = require('../services/fields');
 const { getAuthSettings } = require('../services/authSettings');
 const { issueInvite, inviteBaseUrl } = require('../services/invites');
+const ticketImport = require('../services/ticketImport');
 
 const router = express.Router();
 router.use(requireAuth, requireRole('Admin', 'Manager'));
@@ -37,6 +40,7 @@ const SIGN_IN_LABEL = { entra: 'microsoft', google: 'google', local: 'local' };
 const COLUMNS = {
   locations: ['company', 'name', 'code', 'address', 'timezone', 'phone', 'use_extensions', 'primary', 'extensions_via'],
   users: ['email', 'name', 'role', 'sign_in', 'send_invite', 'company', 'location', 'job_title', 'extension', 'direct', 'mobile'],
+  tickets: ticketImport.COLUMNS,
 };
 
 const SAMPLES = {
@@ -50,6 +54,7 @@ const SAMPLES = {
     ['sam.lee@acme.example', 'Sam Lee', 'Viewer', 'local', 'yes', 'Acme Corp', 'EAST', 'Warehouse Lead', '220', '', '936-555-0142'],
     ['pat.kim@acme.example', 'Pat Kim', 'Tech', 'local', 'no', '', '', '', '', '', ''],
   ],
+  tickets: ticketImport.SAMPLE,
 };
 
 // ── CSV helpers ─────────────────────────────────────────────────────────
@@ -86,7 +91,7 @@ function readCsv(text, kind) {
   const known = new Set(COLUMNS[kind]);
   const unknown = header.filter((h) => h && !known.has(h));
   if (unknown.length) throw new Error(`Unknown column${unknown.length > 1 ? 's' : ''}: ${unknown.join(', ')}. Columns: ${COLUMNS[kind].join(', ')}`);
-  const required = kind === 'locations' ? ['company', 'name'] : ['email'];
+  const required = { locations: ['company', 'name'], users: ['email'], tickets: ['title'] }[kind];
   const missing = required.filter((c) => !header.includes(c));
   if (missing.length) throw new Error(`Missing required column${missing.length > 1 ? 's' : ''}: ${missing.join(', ')}`);
   const body = records.slice(1).filter((r) => r.some((c) => String(c).trim()));
@@ -578,6 +583,41 @@ async function applyUsers(plan, importer) {
 
 // ── Preview / apply ─────────────────────────────────────────────────────
 
+// Tickets: the plan is built again inside the transaction with the
+// projects locked, so numbers can't be taken between preview and import.
+async function importTickets(req, res, parsed) {
+  const opts = req.body.options || {};
+  const user = req.session.user;
+  const view = (out) => ({
+    summary: summarize(out.plan),
+    rows: out.plan.map((p) => ({ line: p.line, key: p.key, action: p.action, error: p.error || null, messages: p.messages })),
+    projects: out.projects,
+    options: out.options,
+  });
+  if (!req.body.apply) {
+    const out = await ticketImport.planTickets(pool, parsed, opts, user);
+    return res.json({ applied: false, ...view(out) });
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const out = await ticketImport.planTickets(client, parsed, opts, user, { lock: true });
+    const v = view(out);
+    if (v.summary.error) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Fix the rows with errors, then import again', ...v });
+    }
+    await ticketImport.applyTickets(client, out.plan, user);
+    await client.query('COMMIT');
+    res.json({ applied: true, ...v });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 router.post('/:kind', async (req, res) => {
   const { kind } = req.params;
   if (!COLUMNS[kind]) return res.status(404).json({ error: 'not found' });
@@ -586,6 +626,17 @@ router.post('/:kind', async (req, res) => {
     parsed = readCsv(req.body?.csv, kind);
   } catch (e) {
     return res.status(400).json({ error: e.message });
+  }
+  if (kind === 'tickets') {
+    try {
+      return await importTickets(req, res, parsed);
+    } catch (err) {
+      if (err.userFacing) {
+        return res.status(400).json({ error: err.message });
+      }
+      console.error('tickets import:', err);
+      return res.status(500).json({ error: 'Import failed; nothing was changed' });
+    }
   }
   try {
     const plan = kind === 'locations' ? await planLocations(parsed) : await planUsers(parsed, req.session.user);

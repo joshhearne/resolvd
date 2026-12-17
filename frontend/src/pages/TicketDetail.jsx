@@ -583,7 +583,14 @@ function SourceField({ ticket, canEdit, saving, onSave }) {
   }
   return (
     <div className="flex items-center justify-between">
-      <span className="text-sm text-fg">{label}</span>
+      <span className="text-sm text-fg">
+        {label}
+        {ticket.legacy_ref && (
+          <span className="text-fg-muted" title="This ticket's ID in the system it was imported from">
+            {" "}· was <span className="font-mono">{ticket.legacy_ref}</span>
+          </span>
+        )}
+      </span>
       {canEdit && sources && (
         <button onClick={() => setEditing(true)} className="text-xs text-brand hover:underline">Edit</button>
       )}

@@ -198,17 +198,17 @@ router.get('/', requireAuth, async (req, res) => {
       const term = `%${q.trim()}%`;
       const mode = await getMode(pool);
       if (mode === 'off') {
-        where.push(`(t.title ILIKE $${p} OR t.internal_ref ILIKE $${p+1} OR t.description ILIKE $${p+2} OR t.external_ticket_ref ILIKE $${p+3})`);
-        params.push(term, term, term, term);
-        p += 4;
+        where.push(`(t.title ILIKE $${p} OR t.internal_ref ILIKE $${p+1} OR t.description ILIKE $${p+2} OR t.external_ticket_ref ILIKE $${p+3} OR t.legacy_ref ILIKE $${p+4})`);
+        params.push(term, term, term, term, term);
+        p += 5;
       } else {
         const tokenHashes = blindIndex.hashQuery(q);
         const titleClause = tokenHashes.length
           ? `t.title_blind_idx && $${p++}::text[]`
           : null;
         if (tokenHashes.length) params.push(tokenHashes);
-        const refClauses = [`t.internal_ref ILIKE $${p++}`, `t.external_ticket_ref ILIKE $${p++}`];
-        params.push(term, term);
+        const refClauses = [`t.internal_ref ILIKE $${p++}`, `t.external_ticket_ref ILIKE $${p++}`, `t.legacy_ref ILIKE $${p++}`];
+        params.push(term, term, term);
         const clauses = titleClause ? [titleClause, ...refClauses] : refClauses;
         where.push(`(${clauses.join(' OR ')})`);
         postFilterTerm = q.trim().toLowerCase();
@@ -360,7 +360,8 @@ router.get('/', requireAuth, async (req, res) => {
         (r.title && r.title.toLowerCase().includes(postFilterTerm)) ||
         (r.description && r.description.toLowerCase().includes(postFilterTerm)) ||
         (r.internal_ref && r.internal_ref.toLowerCase().includes(postFilterTerm)) ||
-        (r.external_ticket_ref && r.external_ticket_ref.toLowerCase().includes(postFilterTerm))
+        (r.external_ticket_ref && r.external_ticket_ref.toLowerCase().includes(postFilterTerm)) ||
+        (r.legacy_ref && r.legacy_ref.toLowerCase().includes(postFilterTerm))
       );
       // Total in encrypted mode is approximate — the filter is partly
       // post-fetch, so we report the visible count rather than recompute.
