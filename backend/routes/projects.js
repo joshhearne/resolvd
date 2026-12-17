@@ -519,7 +519,7 @@ router.post('/:id/members/bulk', requireAuth, requireRole('Admin', 'Manager'), a
     }
 
     const members = await pool.query(`
-      SELECT pm.id, pm.user_id, pm.role_override, pm.added_at,
+      SELECT pm.id, pm.user_id, pm.role_override, pm.is_agent, pm.added_at,
         u.display_name, u.email, u.role as global_role, u.status,
         adder.display_name as added_by_name
       FROM project_members pm
@@ -533,6 +533,79 @@ router.post('/:id/members/bulk', requireAuth, requireRole('Admin', 'Manager'), a
   } catch (err) {
     console.error('bulk add members failed:', err);
     res.status(500).json({ error: 'Database error' });
+  }
+});
+
+// PATCH /api/projects/:id/members — Admin/Manager batch edit of existing
+// members. Body: { changes: [{ user_id, role_override?, is_agent? }] }.
+// role_override null/'' clears the override (the global role applies).
+// All rows are checked first and saved in one transaction, so a bad row
+// saves nothing. Returns the full member list.
+router.patch('/:id/members', requireAuth, requireRole('Admin', 'Manager'), async (req, res) => {
+  const changes = req.body?.changes;
+  if (!Array.isArray(changes) || changes.length === 0) {
+    return res.status(400).json({ error: 'changes array required' });
+  }
+  if (changes.length > 500) return res.status(400).json({ error: 'Limited to 500 members per save' });
+  const rows = [];
+  const seen = new Set();
+  for (const c of changes) {
+    const uid = Number(c?.user_id);
+    if (!Number.isInteger(uid) || uid <= 0) return res.status(400).json({ error: 'Each change needs a user_id' });
+    if (seen.has(uid)) return res.status(400).json({ error: 'A member appears twice in the changes' });
+    seen.add(uid);
+    const hasRole = Object.prototype.hasOwnProperty.call(c, 'role_override');
+    const hasAgent = Object.prototype.hasOwnProperty.call(c, 'is_agent');
+    if (!hasRole && !hasAgent) return res.status(400).json({ error: 'Each change needs role_override or is_agent' });
+    if (hasRole && c.role_override && !VALID_ROLES.includes(c.role_override)) {
+      return res.status(400).json({ error: `Invalid role_override: ${c.role_override}` });
+    }
+    if (hasAgent && typeof c.is_agent !== 'boolean') return res.status(400).json({ error: 'is_agent must be boolean' });
+    rows.push({ uid, hasRole, role: c.role_override || null, hasAgent, agent: c.is_agent });
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const existing = await client.query(
+      'SELECT user_id FROM project_members WHERE project_id = $1 AND user_id = ANY($2::int[]) FOR UPDATE',
+      [req.params.id, rows.map((r) => r.uid)]
+    );
+    if (existing.rows.length !== rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'One or more users are not members of this project' });
+    }
+    for (const r of rows) {
+      const sets = [];
+      const values = [];
+      let p = 1;
+      if (r.hasRole) { sets.push(`role_override = $${p++}`); values.push(r.role); }
+      if (r.hasAgent) { sets.push(`is_agent = $${p++}`); values.push(r.agent); }
+      // Same rule as the single-member edit: a Tech override implies agent.
+      else if (r.hasRole && r.role === 'Tech') { sets.push(`is_agent = $${p++}`); values.push(true); }
+      values.push(req.params.id, r.uid);
+      await client.query(
+        `UPDATE project_members SET ${sets.join(', ')} WHERE project_id = $${p++} AND user_id = $${p}`,
+        values
+      );
+    }
+    await client.query('COMMIT');
+    const members = await pool.query(`
+      SELECT pm.id, pm.user_id, pm.role_override, pm.is_agent, pm.added_at,
+        u.display_name, u.email, u.role as global_role, u.status,
+        adder.display_name as added_by_name
+      FROM project_members pm
+      JOIN users u ON pm.user_id = u.id
+      LEFT JOIN users adder ON pm.added_by = adder.id
+      WHERE pm.project_id = $1
+      ORDER BY u.display_name ASC
+    `, [req.params.id]);
+    res.json({ updated: rows.length, members: members.rows });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('batch member edit failed:', err);
+    res.status(500).json({ error: 'Database error' });
+  } finally {
+    client.release();
   }
 });
 
