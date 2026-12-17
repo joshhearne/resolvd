@@ -57,6 +57,7 @@ export default function ProjectDetail() {
     allow_asset_linking: false,
     asset_company_ids: [],
     private_tickets: false,
+    project_management: false,
   });
   const [companies, setCompanies] = useState([]);
   const [savingSettings, setSavingSettings] = useState(false);
@@ -105,6 +106,7 @@ export default function ProjectDetail() {
           allow_asset_linking: proj.allow_asset_linking === true,
           asset_company_ids: proj.asset_company_ids || [],
           private_tickets: proj.private_tickets === true,
+          project_management: proj.project_management === true,
         });
         api.get('/api/companies').then(setCompanies).catch(() => setCompanies([]));
         setAllUsers(users);
@@ -142,6 +144,7 @@ export default function ProjectDetail() {
         allow_asset_linking: editForm.allow_asset_linking,
         asset_company_ids: editForm.asset_company_ids,
         private_tickets: editForm.private_tickets,
+        project_management: editForm.project_management,
       });
       setProject((p) => ({ ...p, ...updated }));
       setEditing(false);
@@ -286,6 +289,14 @@ export default function ProjectDetail() {
                   Private tickets
                 </span>
               )}
+              {project.project_management && (
+                <span
+                  className="text-xs px-2 py-0.5 rounded-full bg-brand/10 text-brand"
+                  title="Start dates, dependencies, board and timeline"
+                >
+                  Project management
+                </span>
+              )}
             </div>
             {!editing && (
               <h1 className="text-lg font-semibold text-fg mt-1">
@@ -299,6 +310,15 @@ export default function ProjectDetail() {
             )}
           </div>
           <div className="flex gap-2">
+            {project.project_management && (
+              <Link
+                to={`/projects/${project.id}/plan`}
+                className="btn-primary btn btn-sm"
+                title="Board and timeline for this project"
+              >
+                Plan
+              </Link>
+            )}
             <Link
               to={`/kb/${project.id}`}
               className="btn-secondary btn btn-sm inline-flex items-center gap-1.5"
@@ -411,6 +431,31 @@ export default function ProjectDetail() {
                   When on, every newly-activated user (SSO first login or
                   invite acceptance) is added as a member here. Useful for
                   org-wide queues like the helpdesk / incident project.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-start gap-2">
+              <input
+                type="checkbox"
+                id="edit_project_management"
+                checked={editForm.project_management}
+                onChange={(e) =>
+                  setEditForm((f) => ({
+                    ...f,
+                    project_management: e.target.checked,
+                  }))
+                }
+                className="h-4 w-4 mt-0.5 rounded border-border-strong text-brand focus:ring-brand/40"
+              />
+              <div>
+                <label htmlFor="edit_project_management" className="text-sm text-fg">
+                  Use for project management
+                </label>
+                <p className="text-[11px] text-fg-muted mt-0.5">
+                  Run this project as planned work instead of a ticket queue.
+                  Tickets get start dates as well as due dates, can block one
+                  another (work can&apos;t start until the blocking ticket is
+                  complete), and the project gets a board and timeline view.
                 </p>
               </div>
             </div>
@@ -890,6 +935,110 @@ export default function ProjectDetail() {
           </table>
         )}
       </div>
+
+      {project.status === "archived" && user?.role === "Admin" && (
+        <DeleteProjectCard project={project} onDeleted={() => navigate("/projects")} />
+      )}
     </PageShell>
+  );
+}
+
+// Admin-only, archived projects only. Shows what goes with the project
+// and asks for its prefix before deleting everything for good.
+function DeleteProjectCard({ project, onDeleted }) {
+  const [open, setOpen] = useState(false);
+  const [counts, setCounts] = useState(null);
+  const [typed, setTyped] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function start() {
+    setOpen(true);
+    setTyped("");
+    setCounts(null);
+    try {
+      setCounts((await api.get(`/api/projects/${project.id}/purge`)).counts);
+    } catch (e) {
+      toast.error(e.message);
+    }
+  }
+
+  async function confirmDelete() {
+    setBusy(true);
+    try {
+      await api.post(`/api/projects/${project.id}/purge`, { confirm: typed });
+      toast.success(`${project.prefix} deleted`);
+      onDeleted();
+    } catch (e) {
+      toast.error(e.message);
+      setBusy(false);
+    }
+  }
+
+  const n = (k, one, many) => (counts?.[k] ? `${counts[k]} ${counts[k] === 1 ? one : many}` : null);
+  const lines = counts ? [
+    n("tickets", "ticket", "tickets"),
+    n("comments", "comment", "comments"),
+    n("attachments", "attachment (files are deleted too)", "attachments (files are deleted too)"),
+    n("time_entries", "time entry", "time entries"),
+    n("kb_articles", "knowledge base article", "knowledge base articles"),
+    n("companies", "project-scoped company", "project-scoped companies"),
+    n("members", "membership", "memberships"),
+  ].filter(Boolean) : [];
+  const matches = typed.trim().toUpperCase() === project.prefix.toUpperCase();
+
+  return (
+    <div className="bg-surface border border-red-500/40 rounded-lg shadow-sm p-5 space-y-3">
+      <div className="flex items-start justify-between gap-3 flex-wrap">
+        <div>
+          <h2 className="font-semibold text-red-700 dark:text-red-300">Delete project permanently</h2>
+          <p className="text-sm text-fg-muted mt-0.5">
+            Removes this project and every ticket in it, with their history. This can't be undone.
+          </p>
+        </div>
+        {!open && (
+          <button type="button" onClick={start} className="btn btn-sm bg-red-600 text-white hover:bg-red-700">
+            Delete project…
+          </button>
+        )}
+      </div>
+      {open && (
+        <div className="space-y-3 border-t border-border pt-3">
+          {!counts ? (
+            <p className="text-sm text-fg-dim">Counting what will be deleted…</p>
+          ) : (
+            <>
+              <p className="text-sm text-fg">This will permanently delete:</p>
+              <ul className="list-disc pl-5 text-sm text-fg">
+                {lines.length ? lines.map((l) => <li key={l}>{l}</li>) : <li>The project (it has no tickets)</li>}
+                <li>Its forms, custom fields, schedules, SLA and assignment rules</li>
+              </ul>
+              <p className="text-xs text-fg-muted">
+                Tickets in other projects that were blocked by one of these lose that link. Export anything you need first.
+              </p>
+              <label className="block text-sm text-fg">
+                Type <span className="font-mono font-semibold">{project.prefix}</span> to confirm
+                <input
+                  value={typed}
+                  onChange={(e) => setTyped(e.target.value)}
+                  autoFocus
+                  className="mt-1 block w-48 border border-border-strong rounded-md px-3 py-1.5 text-sm font-mono bg-surface"
+                />
+              </label>
+              <div className="flex gap-2">
+                <button type="button" onClick={() => setOpen(false)} className="btn btn-secondary btn-sm">Cancel</button>
+                <button
+                  type="button"
+                  onClick={confirmDelete}
+                  disabled={!matches || busy}
+                  className="btn btn-sm bg-red-600 text-white hover:bg-red-700 disabled:opacity-50"
+                >
+                  {busy ? "Deleting…" : `Delete ${project.prefix} and ${counts.tickets} ticket${counts.tickets === 1 ? "" : "s"}`}
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+    </div>
   );
 }

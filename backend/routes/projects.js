@@ -2,6 +2,10 @@ const express = require('express');
 const { pool } = require('../db/pool');
 const { requireAuth, requireRole } = require('../middleware/auth');
 const { getRestrictionDefaults, effectiveFlag } = require('../services/restrictions');
+const { getTicketScope, scopeClause } = require('../services/ticketVisibility');
+const { isProjectManager } = require('../services/ticketHelpers');
+const { decryptRows } = require('../services/fields');
+const deps = require('../services/dependencies');
 
 const router = express.Router();
 
@@ -90,8 +94,8 @@ router.get('/:id', requireAuth, async (req, res) => {
     const project = projectResult.rows[0];
     if (!project) return res.status(404).json({ error: 'Project not found' });
 
-    // Access check for non-admins
-    if (user.role !== 'Admin') {
+    // Access check: Admin / Manager see any project; others must be members.
+    if (user.role !== 'Admin' && user.role !== 'Manager') {
       const member = await pool.query(
         'SELECT 1 FROM project_members WHERE project_id = $1 AND user_id = $2',
         [req.params.id, user.id]
@@ -127,7 +131,7 @@ router.get('/:id', requireAuth, async (req, res) => {
 // PATCH /api/projects/:id — Admin only
 router.patch('/:id', requireAuth, requireRole('Admin', 'Manager'), async (req, res) => {
   try {
-    const { name, description, status, has_external_vendor, default_assignee_id, restrict_followers_to_members, restrict_mentions_to_members, auto_add_new_users, ai_context_md, ai_context_enabled, allow_asset_linking, asset_company_ids, private_tickets } = req.body;
+    const { name, description, status, has_external_vendor, default_assignee_id, restrict_followers_to_members, restrict_mentions_to_members, auto_add_new_users, ai_context_md, ai_context_enabled, allow_asset_linking, asset_company_ids, private_tickets, project_management } = req.body;
     const updates = {};
     if (name !== undefined) updates.name = name.trim();
     if (description !== undefined) updates.description = description?.trim() || null;
@@ -164,6 +168,9 @@ router.patch('/:id', requireAuth, requireRole('Admin', 'Manager'), async (req, r
     }
     if (private_tickets !== undefined) {
       updates.private_tickets = private_tickets === true || private_tickets === 'true';
+    }
+    if (project_management !== undefined) {
+      updates.project_management = project_management === true || project_management === 'true';
     }
     if (allow_asset_linking !== undefined) {
       updates.allow_asset_linking = allow_asset_linking !== false && allow_asset_linking !== 'false';
@@ -226,6 +233,167 @@ router.delete('/:id', requireAuth, requireRole('Admin', 'Manager'), async (req, 
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Database error' });
+  }
+});
+
+// ── Permanent delete of an archived project (Admin) ──────────────────
+// Removes the project and everything in it: tickets with their comments,
+// notes, attachments (files too), time entries and audit history, plus
+// the project's KB articles, forms, schedules and project-scoped
+// companies. Other projects' tickets that were blocked by one of these
+// lose that link. The caller must type the project's prefix to confirm.
+
+const PURGE_COUNTS = {
+  tickets: `SELECT COUNT(*)::int AS n FROM tickets WHERE project_id = $1`,
+  comments: `SELECT COUNT(*)::int AS n FROM comments c JOIN tickets t ON t.id = c.ticket_id WHERE t.project_id = $1`,
+  attachments: `SELECT COUNT(*)::int AS n FROM attachments a JOIN tickets t ON t.id = a.ticket_id WHERE t.project_id = $1`,
+  time_entries: `SELECT COUNT(*)::int AS n FROM time_entries e JOIN tickets t ON t.id = e.ticket_id WHERE t.project_id = $1`,
+  kb_articles: `SELECT COUNT(*)::int AS n FROM kb_articles WHERE project_id = $1`,
+  companies: `SELECT COUNT(*)::int AS n FROM companies WHERE project_id = $1`,
+  members: `SELECT COUNT(*)::int AS n FROM project_members WHERE project_id = $1`,
+};
+
+async function purgeCounts(client, projectId) {
+  const out = {};
+  for (const [k, sql] of Object.entries(PURGE_COUNTS)) out[k] = (await client.query(sql, [projectId])).rows[0].n;
+  return out;
+}
+
+// GET /api/projects/:id/purge — what a permanent delete would remove.
+// GET /api/projects/:id/plan — the project-management dashboard: the
+// tickets the caller can see (with start/due dates, status, assignee),
+// the dependency edges between them, and the internal statuses in board
+// order. Same visibility as the ticket grid.
+const PLAN_LIMIT = 2000;
+router.get('/:id/plan', requireAuth, async (req, res) => {
+  try {
+    const user = req.session.user;
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid project id' });
+    const pr = await pool.query('SELECT id, name, prefix, status, project_management FROM projects WHERE id = $1', [id]);
+    const project = pr.rows[0];
+    if (!project) return res.status(404).json({ error: 'Project not found' });
+    if (user.role !== 'Admin' && user.role !== 'Manager') {
+      const m = await pool.query('SELECT 1 FROM project_members WHERE project_id = $1 AND user_id = $2', [id, user.id]);
+      if (!m.rows[0]) return res.status(403).json({ error: 'Not a project member' });
+    }
+    const c = scopeClause(await getTicketScope(user), 't', 2);
+    const tr = await pool.query(
+      `SELECT t.id, t.internal_ref, t.title, t.title_enc, t.internal_status, t.effective_priority,
+              t.assigned_to, u.display_name AS assignee_name,
+              t.start_at, t.due_at, t.created_at, t.resolved_at
+         FROM tickets t LEFT JOIN users u ON u.id = t.assigned_to
+        WHERE t.project_id = $1 AND ${c.sql}
+        ORDER BY COALESCE(t.start_at, t.created_at), t.id
+        LIMIT ${PLAN_LIMIT + 1}`,
+      [id, ...c.params]
+    );
+    const truncated = tr.rows.length > PLAN_LIMIT;
+    const rows = tr.rows.slice(0, PLAN_LIMIT);
+    await decryptRows('tickets', rows);
+    const statuses = await deps.statusMap(pool);
+    const tickets = rows.map((t) => {
+      const s = statuses.get(t.internal_status);
+      return {
+        id: t.id, ref: t.internal_ref, title: t.title,
+        status: t.internal_status, priority: t.effective_priority,
+        complete: deps.isComplete(s),
+        assigned_to: t.assigned_to, assignee_name: t.assignee_name || null,
+        start_at: t.start_at, due_at: t.due_at, created_at: t.created_at, resolved_at: t.resolved_at,
+      };
+    });
+    const ids = tickets.map((t) => t.id);
+    const er = ids.length
+      ? await pool.query(
+        `SELECT id, blocker_id, blocked_id FROM ticket_dependencies
+          WHERE blocker_id = ANY($1::int[]) AND blocked_id = ANY($1::int[])`,
+        [ids]
+      )
+      : { rows: [] };
+    const statusList = [...statuses.values()]
+      .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0))
+      .map((s) => ({
+        name: s.name, color: s.color, is_initial: !!s.is_initial,
+        is_terminal: !!s.is_terminal, complete: deps.isComplete(s),
+      }));
+    res.json({
+      project,
+      tickets,
+      dependencies: er.rows,
+      statuses: statusList,
+      can_manage: await isProjectManager(pool, { userId: user.id, role: user.role, projectId: id }),
+      truncated,
+    });
+  } catch (err) {
+    console.error('Project plan error:', err);
+    res.status(500).json({ error: 'Failed to load project plan' });
+  }
+});
+
+router.get('/:id/purge', requireAuth, requireRole('Admin'), async (req, res) => {
+  try {
+    const r = await pool.query('SELECT id, name, prefix, status FROM projects WHERE id = $1', [req.params.id]);
+    if (!r.rows[0]) return res.status(404).json({ error: 'Project not found' });
+    res.json({ project: r.rows[0], counts: await purgeCounts(pool, r.rows[0].id) });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Database error' });
+  }
+});
+
+// POST /api/projects/:id/purge { confirm: "<PREFIX>" }
+router.post('/:id/purge', requireAuth, requireRole('Admin'), async (req, res) => {
+  const client = await pool.connect();
+  let files = [];
+  try {
+    await client.query('BEGIN');
+    const r = await client.query('SELECT id, name, prefix, status FROM projects WHERE id = $1 FOR UPDATE', [req.params.id]);
+    const proj = r.rows[0];
+    if (!proj) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Project not found' }); }
+    if (proj.status !== 'archived') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Archive the project before deleting it' });
+    }
+    if (String(req.body?.confirm || '').trim().toUpperCase() !== proj.prefix.toUpperCase()) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: `Type ${proj.prefix} to confirm` });
+    }
+    const counts = await purgeCounts(client, proj.id);
+    files = (await client.query(
+      `SELECT a.filename FROM attachments a JOIN tickets t ON t.id = a.ticket_id WHERE t.project_id = $1`, [proj.id]
+    )).rows.map((x) => x.filename).filter(Boolean);
+    // Tickets elsewhere that were blocked by one of these lose the link.
+    await client.query(
+      `UPDATE tickets SET blocked_by_ticket = NULL,
+              blocker_type = CASE WHEN blocker_type = 'internal' THEN NULL ELSE blocker_type END
+        WHERE blocked_by_ticket IN (SELECT id FROM tickets WHERE project_id = $1)
+          AND project_id IS DISTINCT FROM $1`,
+      [proj.id]
+    );
+    await client.query(`UPDATE tickets SET blocked_by_ticket = NULL WHERE project_id = $1`, [proj.id]);
+    await client.query('DELETE FROM tickets WHERE project_id = $1', [proj.id]);
+    await client.query('DELETE FROM projects WHERE id = $1', [proj.id]);
+    await client.query(
+      `INSERT INTO audit_log (ticket_id, user_id, action, old_value, note) VALUES (NULL, $1, 'project_deleted', $2, $3)`,
+      [req.session.user.id, `${proj.prefix} ${proj.name}`,
+        `Deleted project ${proj.prefix} with ${counts.tickets} ticket(s), ${counts.comments} comment(s), ${counts.attachments} attachment(s), ${counts.time_entries} time entr(ies)`]
+    );
+    await client.query('COMMIT');
+    res.json({ ok: true, counts });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    files = [];
+    console.error('project purge:', err);
+    res.status(500).json({ error: 'Delete failed; nothing was removed' });
+  } finally {
+    client.release();
+    // Files go only after the rows are gone for good.
+    if (files.length) {
+      const fs = require('fs');
+      const path = require('path');
+      const dir = process.env.UPLOADS_DIR || '/data/uploads';
+      for (const f of files) fs.unlink(path.join(dir, path.basename(f)), () => {});
+    }
   }
 });
 
