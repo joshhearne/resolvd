@@ -10,6 +10,10 @@ import PageShell from "../components/PageShell";
 // project run in project-management mode. Visibility follows the ticket
 // grid; the server enforces dependency rules, so a drag that would start
 // blocked work bounces back with the reason.
+//
+// People who don't manage the project see only their own items. A
+// blocking or waiting ticket that isn't theirs comes back anonymized
+// (`linked`): the ref and whether it's complete, no other details.
 
 const DAY = 86400000;
 const RECENT_DONE_DAYS = 14;
@@ -53,13 +57,19 @@ export default function ProjectPlan() {
   // many open tickets wait on each.
   const derived = useMemo(() => {
     if (!plan) return null;
-    const byId = new Map(plan.tickets.map((t) => [t.id, t]));
+    const linked = plan.linked || [];
+    const byId = new Map([...plan.tickets, ...linked].map((t) => [t.id, t]));
     const blockedBy = new Map();
     const waiting = new Map();
+    // For anonymized tickets: how each one relates to the viewer's tickets.
+    const relations = new Map(linked.map((t) => [t.id, { blocks: [], waitsOn: [] }]));
     for (const e of plan.dependencies) {
       const blocker = byId.get(e.blocker_id);
       const blocked = byId.get(e.blocked_id);
-      if (!blocker || !blocked || blocker.complete) continue;
+      if (!blocker || !blocked) continue;
+      if (relations.has(blocker.id)) relations.get(blocker.id).blocks.push(blocked.ref);
+      if (relations.has(blocked.id)) relations.get(blocked.id).waitsOn.push(blocker.ref);
+      if (blocker.complete) continue;
       if (!blockedBy.has(blocked.id)) blockedBy.set(blocked.id, []);
       blockedBy.get(blocked.id).push(blocker.ref);
       if (!blocked.complete) waiting.set(blocker.id, (waiting.get(blocker.id) || 0) + 1);
@@ -68,7 +78,10 @@ export default function ProjectPlan() {
     const visible = plan.tickets.filter(
       (t) => showDone || !t.complete || (t.resolved_at && new Date(t.resolved_at).getTime() >= cutoff),
     );
-    return { byId, blockedBy, waiting, visible };
+    const linkedVisible = linked
+      .filter((t) => showDone || !t.complete)
+      .map((t) => ({ ...t, ...relations.get(t.id) }));
+    return { byId, blockedBy, waiting, visible, linked: linkedVisible };
   }, [plan, showDone]);
 
   const canMove = ["Admin", "Manager", "Tech"].includes(user?.role);
@@ -126,6 +139,7 @@ export default function ProjectPlan() {
           </div>
           <p className="text-xs text-fg-muted mt-0.5">
             {derived.visible.length} ticket{derived.visible.length === 1 ? "" : "s"}
+            {plan.own_items_only && " assigned to or submitted by you"}
             {plan.truncated && " (showing the first 2,000)"}
             {!project.project_management && " · project-management mode is off for this project"}
           </p>
@@ -158,9 +172,15 @@ export default function ProjectPlan() {
       </div>
 
       {view === "board" ? (
-        <Board plan={plan} derived={derived} canMove={canMove} onMove={moveTicket} />
+        <>
+          <LinkedList items={derived.linked} />
+          <Board plan={plan} derived={derived} canMove={canMove} onMove={moveTicket} />
+        </>
       ) : (
-        <Timeline plan={plan} derived={derived} />
+        <>
+          <Timeline plan={plan} derived={derived} />
+          <LinkedList items={derived.linked} />
+        </>
       )}
     </PageShell>
   );
@@ -253,6 +273,52 @@ function Board({ plan, derived, canMove, onMove }) {
           </div>
         );
       })}
+    </div>
+  );
+}
+
+// An anonymized ticket: ref, done or not, and how it links to yours.
+function LinkedCard({ t }) {
+  return (
+    <div className="rounded-md border border-border bg-surface p-2.5">
+      <div className="flex items-center gap-2">
+        <span
+          className={`h-2 w-2 shrink-0 rounded-full ${t.complete ? "bg-green-500" : "bg-amber-500"}`}
+          title={t.complete ? "Complete" : "Not complete"}
+        />
+        <span className="font-mono text-[11px] text-fg">{t.ref}</span>
+        <span className="ml-auto text-[11px] text-fg-dim">{t.complete ? "Complete" : "Not complete"}</span>
+      </div>
+      <p className="mt-1 text-xs italic text-fg-dim">Details hidden</p>
+      <div className="mt-1.5 flex flex-wrap gap-1.5 text-[11px]">
+        {t.blocks.length > 0 && (
+          <span className={`rounded px-1.5 py-0.5 ${t.complete ? "bg-surface-2 text-fg-muted" : "bg-amber-500/15 text-amber-800 dark:text-amber-300"}`}>
+            Blocks {t.blocks.join(", ")}
+          </span>
+        )}
+        {t.waitsOn.length > 0 && (
+          <span className="rounded bg-brand/10 px-1.5 py-0.5 text-fg">
+            Waiting on {t.waitsOn.join(", ")}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function LinkedList({ items, className = "" }) {
+  if (!items.length) return null;
+  return (
+    <div className={`rounded-lg border border-dashed border-border-strong bg-surface-2/30 p-3 ${className}`}>
+      <h3 className="text-xs font-semibold uppercase tracking-wide text-fg-dim">
+        Linked tickets ({items.length}) · details hidden
+      </h3>
+      <p className="mt-0.5 text-[11px] text-fg-muted">
+        Other people&apos;s work that yours depends on, or that waits on yours.
+      </p>
+      <div className="mt-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+        {items.map((t) => <LinkedCard key={t.id} t={t} />)}
+      </div>
     </div>
   );
 }

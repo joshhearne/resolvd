@@ -181,7 +181,7 @@ function AppRoutes() {
         <Route
           path="projects"
           element={
-            <ProtectedRoute adminOnly>
+            <ProtectedRoute handlerOnly>
               <Projects />
             </ProtectedRoute>
           }
