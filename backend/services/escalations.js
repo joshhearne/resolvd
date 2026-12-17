@@ -51,6 +51,7 @@
 //     project nudge.
 
 const { pool } = require('../db/pool');
+const { canViewTicket } = require('./ticketVisibility');
 const { getUserById } = require('./notificationFanout');
 const { auditLog } = require('./ticketHelpers');
 const sla = require('./sla');
@@ -128,6 +129,8 @@ async function fireAction({ action, step, ticket }) {
     for (const row of r.rows) {
       const u = await getUserById(row.id);
       if (!u) continue;
+      // Private-ticket projects: don't page agents who can't see the ticket.
+      if (!(await canViewTicket({ id: u.id, role: action.target_role }, ticket.id))) continue;
       await fanout.dispatchPerRecipient({ user: u, ...notifyBody(step, ticket) })
         .catch((err) => console.error('escalation notify_role recipient failed:', err.message));
     }

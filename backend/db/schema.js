@@ -250,6 +250,10 @@ async function initSchema() {
     // (SET NULL) when the user is deleted; eligibility (submitter+ role)
     // is enforced at write time, not by the FK.
     await client.query(`ALTER TABLE projects ADD COLUMN IF NOT EXISTS default_assignee_id INTEGER REFERENCES users(id) ON DELETE SET NULL`);
+    // Private tickets: agents on this project see only tickets assigned to
+    // them (plus their own submissions and tickets they follow). Admin /
+    // Manager, globally or by project role override, still see them all.
+    await client.query(`ALTER TABLE projects ADD COLUMN IF NOT EXISTS private_tickets BOOLEAN NOT NULL DEFAULT FALSE`);
     // Per-project mention/follower scope overrides. NULL means "inherit
     // the org-wide default from branding". TRUE/FALSE explicitly overrides
     // it for this project. Admins (global role) bypass the gate either way.

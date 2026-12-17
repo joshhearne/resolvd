@@ -1,5 +1,6 @@
 const express = require('express');
 const { pool } = require('../db/pool');
+const { canViewTicket } = require('../services/ticketVisibility');
 const { requireAuth } = require('../middleware/auth');
 const { isProjectHandler } = require('../services/ticketHelpers');
 const multer = require('multer');
@@ -578,7 +579,7 @@ router.post('/from-ticket/:id', requireAuth, async (req, res) => {
     );
     if (!t.rows[0]) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Ticket not found' }); }
     const ticket = t.rows[0];
-    if (!(await userCanReadProject(user, ticket.project_id))) {
+    if (!(await userCanReadProject(user, ticket.project_id)) || !(await canViewTicket(user, ticket.id))) {
       await client.query('ROLLBACK');
       return res.status(403).json({ error: 'Forbidden' });
     }
@@ -660,7 +661,7 @@ async function loadTicketAndArticle({ user, ticketId, articleId }) {
     [ticketId]
   );
   if (!t.rows[0]) throw { status: 404, error: 'ticket not found' };
-  if (!(await userCanReadProject(user, t.rows[0].project_id))) {
+  if (!(await userCanReadProject(user, t.rows[0].project_id)) || !(await canViewTicket(user, t.rows[0].id))) {
     throw { status: 403, error: 'forbidden (ticket)' };
   }
   if (articleId == null) return { ticket: t.rows[0], article: null };
@@ -1048,7 +1049,6 @@ router.post('/tickets/:id/target-links', requireAuth, async (req, res) => {
     const t = await pool.query('SELECT id, project_id FROM tickets WHERE id = $1', [ticketId]);
     const ticket = t.rows[0];
     if (!ticket) return res.status(404).json({ error: 'Ticket not found' });
-    const { canViewTicket } = require('../services/ticketVisibility');
     if (!(await canViewTicket(user, ticket.id)) || !(await canReadAgentOnly(user, ticket.project_id))) {
       return res.status(403).json({ error: 'Only project handlers can refine KB links' });
     }

@@ -1,5 +1,6 @@
 const express = require('express');
 const { pool } = require('../db/pool');
+const { getTicketScope, scopeClause } = require('../services/ticketVisibility');
 const { requireAuth, requireRole } = require('../middleware/auth');
 const { numericId } = require('../middleware/params');
 const { decryptRows } = require('../services/fields');
@@ -509,11 +510,10 @@ router.get('/:id/tickets', numericId, requireAuth, requireRole('Admin', 'Manager
     const params = [id];
     let projectFilter = '';
     if (!isPriv) {
-      params.push(user.id);
-      projectFilter = `AND EXISTS (
-        SELECT 1 FROM project_members pm
-         WHERE pm.project_id = t.project_id AND pm.user_id = $2
-      )`;
+      // Same scope as the ticket grid (private projects: own assignments).
+      const c = scopeClause(await getTicketScope(user), 't', 2);
+      params.push(...c.params);
+      projectFilter = `AND ${c.sql}`;
     }
     const r = await pool.query(
       `SELECT t.id, t.internal_ref, t.title, t.title_enc,
@@ -554,10 +554,10 @@ router.get('/:id/time', numericId, requireAuth, requireRole('Admin', 'Manager', 
     const params = [id];
     let projectFilter = '';
     if (!isPriv) {
-      params.push(user.id);
-      projectFilter = `AND EXISTS (
-        SELECT 1 FROM project_members pm WHERE pm.project_id = t.project_id AND pm.user_id = $2
-      )`;
+      // Same scope as the ticket grid (private projects: own assignments).
+      const c = scopeClause(await getTicketScope(user), 't', 2);
+      params.push(...c.params);
+      projectFilter = `AND ${c.sql}`;
     }
     const r = await pool.query(
       `SELECT e.id, e.ticket_id, e.user_id, e.duration_minutes, e.billable, e.ended_at,

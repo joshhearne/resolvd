@@ -56,6 +56,7 @@ export default function ProjectDetail() {
     ai_context_enabled: true,
     allow_asset_linking: false,
     asset_company_ids: [],
+    private_tickets: false,
   });
   const [companies, setCompanies] = useState([]);
   const [savingSettings, setSavingSettings] = useState(false);
@@ -103,6 +104,7 @@ export default function ProjectDetail() {
           ai_context_enabled: proj.ai_context_enabled !== false,
           allow_asset_linking: proj.allow_asset_linking === true,
           asset_company_ids: proj.asset_company_ids || [],
+          private_tickets: proj.private_tickets === true,
         });
         api.get('/api/companies').then(setCompanies).catch(() => setCompanies([]));
         setAllUsers(users);
@@ -139,6 +141,7 @@ export default function ProjectDetail() {
         ai_context_enabled: editForm.ai_context_enabled,
         allow_asset_linking: editForm.allow_asset_linking,
         asset_company_ids: editForm.asset_company_ids,
+        private_tickets: editForm.private_tickets,
       });
       setProject((p) => ({ ...p, ...updated }));
       setEditing(false);
@@ -275,6 +278,14 @@ export default function ProjectDetail() {
                   Archived
                 </span>
               )}
+              {project.private_tickets && (
+                <span
+                  className="text-xs px-2 py-0.5 rounded-full bg-surface-2 text-fg-muted"
+                  title="Agents see only tickets assigned to them"
+                >
+                  Private tickets
+                </span>
+              )}
             </div>
             {!editing && (
               <h1 className="text-lg font-semibold text-fg mt-1">
@@ -400,6 +411,31 @@ export default function ProjectDetail() {
                   When on, every newly-activated user (SSO first login or
                   invite acceptance) is added as a member here. Useful for
                   org-wide queues like the helpdesk / incident project.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-start gap-2">
+              <input
+                type="checkbox"
+                id="edit_private_tickets"
+                checked={editForm.private_tickets}
+                onChange={(e) =>
+                  setEditForm((f) => ({
+                    ...f,
+                    private_tickets: e.target.checked,
+                  }))
+                }
+                className="h-4 w-4 mt-0.5 rounded border-border-strong text-brand focus:ring-brand/40"
+              />
+              <div>
+                <label htmlFor="edit_private_tickets" className="text-sm text-fg">
+                  Hide tickets from other agents
+                </label>
+                <p className="text-[11px] text-fg-muted mt-0.5">
+                  Agents see only the tickets assigned to them, plus ones
+                  they submitted or follow. Admins and Managers (including
+                  members with a Manager or Admin role on this project) still
+                  see every ticket.
                 </p>
               </div>
             </div>
