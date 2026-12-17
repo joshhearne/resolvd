@@ -25,6 +25,7 @@ const { auditLog, systemComment, isProjectHandler, isProjectManager, isAssignabl
 const deps = require('../services/dependencies');
 const schedule = require('../services/schedule');
 const projectStatuses = require('../services/projectStatuses');
+const workstreams = require('../services/workstreams');
 const matrix = require('../services/priorityMatrix');
 const vendorSupport = require('../services/vendorSupport');
 const ticketCustomFields = require('../services/ticketCustomFields');
@@ -388,7 +389,7 @@ router.get('/', requireAuth, async (req, res) => {
 router.post('/', requireAuth, requireRole('Admin', 'Manager', 'Tech', 'Submitter'), async (req, res) => {
   try {
     const user = req.session.user;
-    const { project_id, title, description, impact = 2, urgency = 2, external_ticket_ref, assigned_to, contact_ids, submitted_by, form_id, custom_fields, follower_ids, exclude_follower_ids, source, due_at, start_at, impact_level, urgency_level, priority_override, estimate_value, estimate_unit } = req.body;
+    const { project_id, title, description, impact = 2, urgency = 2, external_ticket_ref, assigned_to, contact_ids, submitted_by, form_id, custom_fields, follower_ids, exclude_follower_ids, source, due_at, start_at, impact_level, urgency_level, priority_override, estimate_value, estimate_unit, workstream_id } = req.body;
 
     if (!project_id) return res.status(400).json({ error: 'project_id required' });
     if (!title) return res.status(400).json({ error: 'Title required' });
@@ -422,11 +423,25 @@ router.post('/', requireAuth, requireRole('Admin', 'Manager', 'Tech', 'Submitter
 
     // Verify project exists and is active
     const proj = await pool.query(
-      "SELECT id, default_assignee_id, restrict_followers_to_members, project_management, estimate_default_unit FROM projects WHERE id = $1 AND status = 'active'",
+      "SELECT id, default_assignee_id, restrict_followers_to_members, project_management, estimate_default_unit, workstreams_enabled FROM projects WHERE id = $1 AND status = 'active'",
       [project_id]
     );
     if (!proj.rows[0]) return res.status(404).json({ error: 'Project not found or archived' });
     const isPlanned = proj.rows[0].project_management === true;
+
+    // Workstreams: when the project numbers work by workstream, a new
+    // ticket picks one and is numbered from it (PLAN-A001).
+    let ws = null;
+    if (isPlanned && proj.rows[0].workstreams_enabled) {
+      if (workstream_id == null || workstream_id === '') {
+        return res.status(400).json({ error: 'Pick a workstream for this ticket' });
+      }
+      try {
+        ws = await workstreams.resolve(pool, Number(project_id), workstream_id);
+      } catch (e) {
+        return res.status(e.httpStatus || 500).json({ error: e.message });
+      }
+    }
 
     // Time needed (project management): a business-time amount + unit.
     let estValue = null;
@@ -608,7 +623,9 @@ router.post('/', requireAuth, requireRole('Admin', 'Manager', 'Tech', 'Submitter
     );
 
     const ticket = await transaction(async (client) => {
-      const internalRef = await nextInternalRef(client, Number(project_id));
+      const internalRef = ws
+        ? await workstreams.nextRef(client, ws.id)
+        : await nextInternalRef(client, Number(project_id));
 
       const sensitivePatch = await buildWritePatch(client, 'tickets', {
         title,
@@ -618,7 +635,7 @@ router.post('/', requireAuth, requireRole('Admin', 'Manager', 'Tech', 'Submitter
       const baseCols = ['project_id', 'internal_ref', 'submitted_by', 'assigned_to',
         'impact', 'urgency', 'computed_priority', 'effective_priority', 'external_ticket_ref',
         'title_blind_idx', 'form_id', 'source', 'created_by', 'due_at', 'start_at',
-        'impact_level', 'urgency_level', 'priority_override', 'estimate_value', 'estimate_unit'];
+        'impact_level', 'urgency_level', 'priority_override', 'estimate_value', 'estimate_unit', 'workstream_id'];
       const baseValues = [
         Number(project_id), internalRef, effectiveSubmitterId,
         effectiveAssignee || null,
@@ -627,7 +644,7 @@ router.post('/', requireAuth, requireRole('Admin', 'Manager', 'Tech', 'Submitter
         mode === 'standard' ? blindIndex.buildIndex(title) : null,
         formId,
         ticketSource, user.id, ticketDueAt, ticketStartAt,
-        impLevel, urgLevel, override, estValue, estUnit,
+        impLevel, urgLevel, override, estValue, estUnit, ws ? ws.id : null,
       ];
       const cols = [...baseCols, ...sensitivePatch.cols];
       const values = [...baseValues, ...sensitivePatch.values];
@@ -838,6 +855,7 @@ router.post('/', requireAuth, requireRole('Admin', 'Manager', 'Tech', 'Submitter
       }).catch(err => console.error('fanoutFollowerAdded (create) failed:', err.message));
     }
   } catch (err) {
+    if (err.httpStatus) return res.status(err.httpStatus).json({ error: err.message });
     console.error(err);
     res.status(500).json({ error: 'Database error' });
   }
@@ -929,7 +947,8 @@ router.get('/:id', requireAuth, async (req, res) => {
     const result = await pool.query(`
       SELECT t.*,
         proj.name as project_name, proj.prefix as project_prefix, proj.has_external_vendor as project_has_external_vendor,
-        proj.project_management as project_management,
+        proj.project_management as project_management, proj.workstreams_enabled as project_workstreams_enabled,
+        ws.code as workstream_code, ws.title as workstream_title,
         sub.display_name as submitted_by_name, sub.email as submitted_by_email,
         asgn.display_name as assigned_to_name,
         bt.internal_ref as blocking_ticket_ref, bt.title as blocking_ticket_title, bt.title_enc as blocking_ticket_title_enc, bt.internal_status as blocking_ticket_status,
@@ -945,6 +964,7 @@ router.get('/:id', requireAuth, async (req, res) => {
       LEFT JOIN tickets bt ON t.blocked_by_ticket = bt.id
       LEFT JOIN assets ast ON t.asset_id = ast.id
       LEFT JOIN locations loc ON t.location_id = loc.id
+      LEFT JOIN project_workstreams ws ON ws.id = t.workstream_id
       WHERE t.id = $1
     `, [req.params.id]);
 
@@ -1493,6 +1513,29 @@ router.patch('/:id', requireAuth, async (req, res) => {
           }
         }
       }
+      // Workstream change renumbers the ticket from the new workstream's
+      // series (PLAN-A004 → PLAN-B012). Project Admins / Managers only.
+      if (body.workstream_id !== undefined && Number(body.workstream_id || 0) !== (ticket.workstream_id || 0)) {
+        if (!(await isProjectManager(client, { userId: user.id, role: user.role, projectId: ticket.project_id }))) {
+          throw Object.assign(new Error('Only project Admins and Managers can change a ticket\'s workstream'), { httpStatus: 403 });
+        }
+        if (!(await workstreams.requiredFor(client, ticket.project_id))) {
+          throw Object.assign(new Error('Workstreams are off for this project'), { httpStatus: 400 });
+        }
+        if (!body.workstream_id) {
+          throw Object.assign(new Error('Pick a workstream; every ticket in this project has one'), { httpStatus: 400 });
+        }
+        const next = await workstreams.resolve(client, ticket.project_id, body.workstream_id);
+        const newRef = await workstreams.nextRef(client, next.id);
+        updates.workstream_id = next.id;
+        updates.internal_ref = newRef;
+        await auditLog(client, {
+          ticketId: ticket.id, userId: user.id, action: 'workstream_change',
+          oldValue: ticket.internal_ref, newValue: newRef,
+          note: `Workstream ${next.code} · ${next.title}`,
+        });
+        await systemComment(client, ticket.id, `Renumbered ${ticket.internal_ref} → ${newRef} (workstream ${next.code} · ${next.title}).`);
+      }
       if (pickedInternal !== undefined && pickedInternal !== ticket.internal_status) {
         await projectStatuses.assertAllowed(client, ticket.project_id, 'internal', pickedInternal);
       }
@@ -1891,7 +1934,8 @@ router.patch('/:id', requireAuth, async (req, res) => {
         SELECT t.*,
           proj.name as project_name, proj.prefix as project_prefix,
           proj.has_external_vendor as project_has_external_vendor,
-          proj.project_management as project_management,
+          proj.project_management as project_management, proj.workstreams_enabled as project_workstreams_enabled,
+          ws.code as workstream_code, ws.title as workstream_title,
           sub.display_name as submitted_by_name,
           asgn.display_name as assigned_to_name,
           bt.internal_ref as blocking_ticket_ref, bt.title as blocking_ticket_title,
@@ -1908,6 +1952,7 @@ router.patch('/:id', requireAuth, async (req, res) => {
         LEFT JOIN tickets bt ON t.blocked_by_ticket = bt.id
         LEFT JOIN assets ast ON t.asset_id = ast.id
         LEFT JOIN locations loc ON t.location_id = loc.id
+        LEFT JOIN project_workstreams ws ON ws.id = t.workstream_id
         WHERE t.id = $1
       `, [ticket.id]);
 
@@ -2200,7 +2245,7 @@ router.post('/bulk', requireAuth, requireRole('Admin'), async (req, res) => {
           if (targetProjectId && ticket.project_id !== targetProjectId) {
             const newRef = await nextInternalRef(client, targetProjectId);
             await client.query(
-              `UPDATE tickets SET project_id = $1, internal_ref = $2 WHERE id = $3`,
+              `UPDATE tickets SET project_id = $1, internal_ref = $2, workstream_id = NULL WHERE id = $3`,
               [targetProjectId, newRef, ticket.id]
             );
             // Dependency links stay inside one project; project-management
@@ -2417,7 +2462,7 @@ router.post('/bulk/comment', requireAuth, requireRole('Admin', 'Manager', 'Tech'
 async function moveTicketToProject(client, { ticket, target, userId }) {
   const newRef = await nextInternalRef(client, target.id);
   await client.query(
-    `UPDATE tickets SET project_id = $1, internal_ref = $2, updated_at = NOW() WHERE id = $3`,
+    `UPDATE tickets SET project_id = $1, internal_ref = $2, workstream_id = NULL, updated_at = NOW() WHERE id = $3`,
     [target.id, newRef, ticket.id]
   );
   // Dependency links stay inside one project; project-management projects

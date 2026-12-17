@@ -15,6 +15,7 @@ import MarkdownEditor from "../components/MarkdownEditor";
 import AiRewriteButton from "../components/AiRewriteButton";
 import PageShell from "../components/PageShell";
 import FollowerPicker from "../components/FollowerPicker";
+import WorkstreamPicker from "../components/WorkstreamPicker";
 
 function todayLocal() {
   const d = new Date();
@@ -77,6 +78,9 @@ export default function NewTicket() {
   const [users, setUsers] = useState([]);
   const [assignees, setAssignees] = useState([]);
   const [myProjectRole, setMyProjectRole] = useState(null);
+  // Workstreams of the chosen project (null = it doesn't use them).
+  const [workstreams, setWorkstreams] = useState(null);
+  const [workstreamId, setWorkstreamId] = useState(null);
   const [onBehalfOfId, setOnBehalfOfId] = useState("");
   const canFileOnBehalf = ["Admin", "Manager"].includes(user?.role) || ["Admin", "Manager"].includes(myProjectRole);
   const isAgentUser = ["Admin", "Manager", "Tech"].includes(user?.role);
@@ -98,6 +102,8 @@ export default function NewTicket() {
     setUsers([]);
     setAssignees([]);
     setMyProjectRole(null);
+    setWorkstreams(null);
+    setWorkstreamId(null);
     if (!form.project_id) return;
     let live = true;
     api.get(`/api/projects/${form.project_id}`).then((p) => {
@@ -105,6 +111,12 @@ export default function NewTicket() {
       if (p.project_management) {
         const unit = p.estimate_default_unit || p.org_estimate_default_unit || "days";
         setForm((f) => ({ ...f, estimate_unit: unit, start_date: f.start_date || todayLocal() }));
+      }
+      if (p.project_management && p.workstreams_enabled) {
+        const ws = p.workstreams || [];
+        setWorkstreams(ws);
+        // Only one: use it. Several: the filer chooses.
+        if (ws.length === 1) setWorkstreamId(ws[0].id);
       }
       const members = p.members || [];
       setMyProjectRole(members.find((m) => m.user_id === user?.id)?.role_override || null);
@@ -384,6 +396,10 @@ export default function NewTicket() {
       const empty = v == null || v === "" || (f.type === "bool" && !v) || (Array.isArray(v) && v.length === 0);
       if (empty) { toast.error(`"${f.label}" is required`); return; }
     }
+    if (workstreams && !workstreamId) {
+      toast.error(workstreams.length ? "Pick a workstream" : "Add a workstream for this ticket first");
+      return;
+    }
     if (isPlanned && isAgentUser && !form.due_date && !(Number(form.estimate_value) > 0)) {
       toast.error("Set a due date, or the time needed so the due date can be worked out");
       return;
@@ -397,6 +413,7 @@ export default function NewTicket() {
         impact: Number(form.impact),
         urgency: Number(form.urgency),
         ...(isPlanned ? { impact_level: form.impact_level, urgency_level: form.urgency_level } : {}),
+        ...(workstreams && workstreamId ? { workstream_id: workstreamId } : {}),
         external_ticket_ref: form.external_ticket_ref.trim() || null,
         contact_ids: selectedContactIds,
         ...(ccFollowers.length ? { follower_ids: ccFollowers.map((f) => f.id) } : {}),
@@ -518,6 +535,23 @@ export default function NewTicket() {
           )}
         </div>
 
+        {workstreams && (
+          <div>
+            <label htmlFor="new-ws-select" className="block text-sm font-medium text-fg mb-1">
+              Workstream <span className="text-red-500">*</span>
+            </label>
+            <WorkstreamPicker
+              idPrefix="new-ws"
+              projectId={form.project_id}
+              workstreams={workstreams}
+              value={workstreamId}
+              onChange={setWorkstreamId}
+              onCreated={(w) => setWorkstreams((list) => [...(list || []), w])}
+              canCreate={isAgentUser}
+            />
+          </div>
+        )}
+
         {categories.length > 0 && (
           <div className="space-y-4 border border-border rounded-md p-4 bg-surface-2/30">
             <div>
@@ -622,7 +656,7 @@ export default function NewTicket() {
               onChange={(v) => setForm((f) => ({ ...f, ...v }))}
             />
             {isAgentUser && (
-              <div className="grid gap-3 sm:grid-cols-3 border-t border-border pt-4">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 border-t border-border pt-4 [&>*]:min-w-0">
                 <label className="block">
                   <span className="block text-sm font-medium text-fg mb-1">Start date</span>
                   <input
@@ -631,7 +665,7 @@ export default function NewTicket() {
                     value={form.start_date}
                     max={form.due_date || undefined}
                     onChange={(e) => set("start_date", e.target.value)}
-                    className="w-full border border-border-strong rounded-md px-3 py-2 text-sm bg-surface focus:outline-none focus:ring-2 focus:ring-brand/40"
+                    className="w-full min-w-0 border border-border-strong rounded-md px-3 py-2 text-sm bg-surface focus:outline-none focus:ring-2 focus:ring-brand/40"
                   />
                   <span className="mt-1 block text-[11px] text-fg-dim">Left empty, work starts today.</span>
                 </label>

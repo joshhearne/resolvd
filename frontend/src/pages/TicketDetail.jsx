@@ -29,6 +29,7 @@ import {
 } from "../context/StatusesContext";
 import PriorityBadge from "../components/PriorityBadge";
 import TicketLinkPicker from "../components/TicketLinkPicker";
+import WorkstreamPicker from "../components/WorkstreamPicker";
 import PrioritySliders, { EstimateInput, formatEstimate, legacyToLevel } from "../components/PrioritySliders";
 import StatusBadge from "../components/StatusBadge";
 import MarkdownEditor from "../components/MarkdownEditor";
@@ -834,7 +835,57 @@ function EstimateField({ ticket, canEdit, saving, onSave, defaultUnit }) {
 
 // Priority & Scheduling (project-management projects): impact / urgency /
 // priority sliders, then the start date, due date and time needed.
-function PriorityScheduleCard({ ticket, canEdit, canPrioritize, saving, onSave, defaultUnit }) {
+// Workstream of a ticket in a project that numbers work by workstream.
+// Changing it renumbers the ticket from the new workstream's series.
+function WorkstreamField({ ticket, project, canChange, saving, onSave, onWorkstreamAdded }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(null);
+  const list = project?.workstreams || [];
+  const label = ticket.workstream_code ? `${ticket.workstream_code} · ${ticket.workstream_title}` : null;
+  if (editing) {
+    const target = list.find((w) => w.id === draft);
+    return (
+      <div className="space-y-2">
+        <WorkstreamPicker
+          idPrefix={`ws-${ticket.id}`}
+          projectId={ticket.project_id}
+          workstreams={list}
+          value={draft}
+          onChange={setDraft}
+          onCreated={onWorkstreamAdded}
+          canCreate
+        />
+        <div className="flex gap-2">
+          <button
+            type="button"
+            disabled={saving || !target || target.id === ticket.workstream_id}
+            onClick={async () => {
+              if (!window.confirm(`Move ${ticket.internal_ref} to workstream ${target.code}? It will be renumbered ${target.next_ref}.`)) return;
+              await onSave({ workstream_id: target.id });
+              setEditing(false);
+            }}
+            className="btn-primary btn btn-sm disabled:opacity-50"
+          >
+            Move and renumber
+          </button>
+          <button type="button" onClick={() => setEditing(false)} className="btn-secondary btn btn-sm">Cancel</button>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="flex items-center justify-between gap-2">
+      <span className="text-sm text-fg">{label || <span className="text-fg-dim">None (numbered before workstreams)</span>}</span>
+      {canChange && (
+        <button type="button" onClick={() => { setDraft(ticket.workstream_id || null); setEditing(true); }} className="text-xs text-brand hover:underline">
+          {label ? "Change" : "Set"}
+        </button>
+      )}
+    </div>
+  );
+}
+
+function PriorityScheduleCard({ ticket, canEdit, canPrioritize, saving, onSave, defaultUnit, project, onWorkstreamAdded }) {
   const canOverride = canPrioritize;
   const fromTicket = () => ({
     impact_level: ticket.impact_level ?? legacyToLevel(ticket.impact),
@@ -882,6 +933,18 @@ function PriorityScheduleCard({ ticket, canEdit, canPrioritize, saving, onSave, 
         </div>
       )}
       <dl className="space-y-3 border-t border-border pt-3">
+        {ticket.project_workstreams_enabled && (
+          <Field label="Workstream">
+            <WorkstreamField
+              ticket={ticket}
+              project={project}
+              canChange={canPrioritize && !!project}
+              saving={saving}
+              onSave={onSave}
+              onWorkstreamAdded={onWorkstreamAdded}
+            />
+          </Field>
+        )}
         <Field label="Start date">
           <StartDateField ticket={ticket} canEdit={canEdit} saving={saving} onSave={onSave} />
         </Field>
@@ -3435,6 +3498,8 @@ export default function TicketDetail() {
               saving={saving}
               onSave={patch}
               defaultUnit={project?.estimate_default_unit || project?.org_estimate_default_unit || "days"}
+              project={project}
+              onWorkstreamAdded={(w) => setProject((p) => (p ? { ...p, workstreams: [...(p.workstreams || []), w] } : p))}
             />
           ) : (
           <div className="bg-surface rounded-lg border border-border shadow-sm p-4 space-y-3">

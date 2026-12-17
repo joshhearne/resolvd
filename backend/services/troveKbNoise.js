@@ -12,7 +12,7 @@ const { pool } = require('../db/pool');
 const MAX_PATTERN = 300;
 
 const BUILTINS = [
-  { kind: 'regex', pattern: String.raw`\[[A-Z0-9]+-\d+\]\s*SLA\s+(warning|breach)\b`, note: 'SLA notice echoed back by email, e.g. "[INC-0528] SLA breach: resolve window missed"' },
+  { kind: 'regex', pattern: String.raw`\[[A-Z0-9]+-[A-Z]{0,2}\d+\]\s*SLA\s+(warning|breach)\b`, note: 'SLA notice echoed back by email, e.g. "[INC-0528] SLA breach: resolve window missed"' },
   { kind: 'regex', pattern: String.raw`\bSLA\s+(warning|breach)\s*:`, note: 'SLA notice, any ticket' },
   { kind: 'regex', pattern: String.raw`\b(response|resolve)\s+SLA\b.*\b(closing|missed|breached|due)\b`, note: 'SLA window text' },
   { kind: 'regex', pattern: String.raw`^\s*Ticket moved(?: \(bulk\))? from project\b`, note: 'Ticket moved between projects' },
