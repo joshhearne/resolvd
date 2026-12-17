@@ -33,7 +33,9 @@ router.get('/', requireAuth, async (req, res) => {
       result = await pool.query(`
         SELECT p.*,
           u.display_name as created_by_name,
-          (SELECT COUNT(*) FROM tickets t WHERE t.project_id = p.id)::int as ticket_count,
+          CASE WHEN $2 THEN (SELECT COUNT(*) FROM tickets t WHERE t.project_id = p.id)
+               ELSE (SELECT COUNT(*) FROM tickets t WHERE t.project_id = p.id
+                        AND (t.assigned_to = $1 OR t.submitted_by = $1)) END::int as ticket_count,
           (SELECT COUNT(*) FROM project_members pm2 WHERE pm2.project_id = p.id)::int as member_count,
           pm.role_override,
           (sp.user_id IS NOT NULL) AS starred
@@ -43,7 +45,7 @@ router.get('/', requireAuth, async (req, res) => {
         LEFT JOIN user_starred_projects sp ON sp.project_id = p.id AND sp.user_id = $1
         WHERE p.status = 'active'
         ORDER BY starred DESC, p.name ASC
-      `, [user.id]);
+      `, [user.id, user.role === 'Manager']);
     }
 
     res.json(result.rows);
@@ -259,11 +261,14 @@ async function purgeCounts(client, projectId) {
   return out;
 }
 
-// GET /api/projects/:id/purge — what a permanent delete would remove.
 // GET /api/projects/:id/plan — the project-management dashboard: the
-// tickets the caller can see (with start/due dates, status, assignee),
-// the dependency edges between them, and the internal statuses in board
-// order. Same visibility as the ticket grid.
+// tickets (with start/due dates, status, assignee), the dependency edges
+// touching them, and the internal statuses in board order.
+//
+// Project Admins / Managers see every ticket they can see in the grid.
+// Everyone else sees only their own items (assigned to or submitted by
+// them). A blocking or waiting ticket outside that set still appears,
+// anonymized: its ref and whether it's complete, nothing else.
 const PLAN_LIMIT = 2000;
 router.get('/:id/plan', requireAuth, async (req, res) => {
   try {
@@ -277,16 +282,23 @@ router.get('/:id/plan', requireAuth, async (req, res) => {
       const m = await pool.query('SELECT 1 FROM project_members WHERE project_id = $1 AND user_id = $2', [id, user.id]);
       if (!m.rows[0]) return res.status(403).json({ error: 'Not a project member' });
     }
+    const canManage = await isProjectManager(pool, { userId: user.id, role: user.role, projectId: id });
     const c = scopeClause(await getTicketScope(user), 't', 2);
+    const params = [id, ...c.params];
+    let own = '';
+    if (!canManage) {
+      params.push(user.id);
+      own = `AND (t.assigned_to = $${params.length} OR t.submitted_by = $${params.length})`;
+    }
     const tr = await pool.query(
       `SELECT t.id, t.internal_ref, t.title, t.title_enc, t.internal_status, t.effective_priority,
               t.assigned_to, u.display_name AS assignee_name,
               t.start_at, t.due_at, t.created_at, t.resolved_at
          FROM tickets t LEFT JOIN users u ON u.id = t.assigned_to
-        WHERE t.project_id = $1 AND ${c.sql}
+        WHERE t.project_id = $1 AND ${c.sql} ${own}
         ORDER BY COALESCE(t.start_at, t.created_at), t.id
         LIMIT ${PLAN_LIMIT + 1}`,
-      [id, ...c.params]
+      params
     );
     const truncated = tr.rows.length > PLAN_LIMIT;
     const rows = tr.rows.slice(0, PLAN_LIMIT);
@@ -306,10 +318,20 @@ router.get('/:id/plan', requireAuth, async (req, res) => {
     const er = ids.length
       ? await pool.query(
         `SELECT id, blocker_id, blocked_id FROM ticket_dependencies
-          WHERE blocker_id = ANY($1::int[]) AND blocked_id = ANY($1::int[])`,
+          WHERE blocker_id = ANY($1::int[]) OR blocked_id = ANY($1::int[])`,
         [ids]
       )
       : { rows: [] };
+    // The far end of an edge that isn't on the plan: ref + complete only.
+    const shown = new Set(ids);
+    const otherIds = [...new Set(er.rows.flatMap((e) => [e.blocker_id, e.blocked_id]))].filter((x) => !shown.has(x));
+    const lr = otherIds.length
+      ? await pool.query('SELECT id, internal_ref, internal_status FROM tickets WHERE id = ANY($1::int[])', [otherIds])
+      : { rows: [] };
+    const linked = lr.rows.map((t) => ({
+      id: t.id, ref: t.internal_ref, anonymized: true,
+      complete: deps.isComplete(statuses.get(t.internal_status)),
+    }));
     const statusList = [...statuses.values()]
       .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0))
       .map((s) => ({
@@ -319,9 +341,11 @@ router.get('/:id/plan', requireAuth, async (req, res) => {
     res.json({
       project,
       tickets,
+      linked,
       dependencies: er.rows,
       statuses: statusList,
-      can_manage: await isProjectManager(pool, { userId: user.id, role: user.role, projectId: id }),
+      can_manage: canManage,
+      own_items_only: !canManage,
       truncated,
     });
   } catch (err) {
@@ -330,6 +354,7 @@ router.get('/:id/plan', requireAuth, async (req, res) => {
   }
 });
 
+// GET /api/projects/:id/purge — what a permanent delete would remove.
 router.get('/:id/purge', requireAuth, requireRole('Admin'), async (req, res) => {
   try {
     const r = await pool.query('SELECT id, name, prefix, status FROM projects WHERE id = $1', [req.params.id]);

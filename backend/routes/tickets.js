@@ -1141,7 +1141,13 @@ router.get('/:id/dependencies', numericId, requireAuth, async (req, res) => {
     // Linked tickets the caller can't see show as a ref only.
     for (const side of ['blocked_by', 'blocking']) {
       for (const d of list[side]) {
-        if (!(await canViewTicket(user, d.id))) Object.assign(d, { title: null, assignee_name: null, hidden: true });
+        if (!(await canViewTicket(user, d.id))) {
+          // Anonymized: ref and whether it's complete, nothing else.
+          Object.assign(d, {
+            title: null, status: null, status_color: null, assigned_to: null,
+            assignee_name: null, start_at: null, due_at: null, hidden: true,
+          });
+        }
       }
     }
     const canEdit = await isProjectManager(pool, { userId: user.id, role: user.role, projectId: t.rows[0].project_id });

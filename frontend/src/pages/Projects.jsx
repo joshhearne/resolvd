@@ -3,6 +3,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import toast from "react-hot-toast";
 import { api } from "../utils/api";
 import { useBranding } from "../context/BrandingContext";
+import { useAuth } from "../context/AuthContext";
 import PageShell from "../components/PageShell";
 
 function StatusPill({ status }) {
@@ -19,6 +20,10 @@ function StatusPill({ status }) {
 
 export default function Projects() {
   const { branding } = useBranding();
+  const { user } = useAuth();
+  // Admins / Managers manage projects. Techs get a read-only list of the
+  // projects they belong to, each opening its Plan (their own items only).
+  const canManage = ["Admin", "Manager"].includes(user?.role);
   const mspMode = branding?.enable_customer_companies === true;
   const externalLabel = mspMode
     ? "This project has external contacts (vendors / customers)"
@@ -141,15 +146,17 @@ export default function Projects() {
     <PageShell variant="wide" className="space-y-6">
       <div className="flex items-center justify-between">
         <h1 className="text-xl font-semibold text-fg">Projects</h1>
-        <button
-          onClick={() => setShowForm((s) => !s)}
-          className="btn-primary btn btn-sm"
-        >
-          {showForm ? "Cancel" : "+ New Project"}
-        </button>
+        {canManage && (
+          <button
+            onClick={() => setShowForm((s) => !s)}
+            className="btn-primary btn btn-sm"
+          >
+            {showForm ? "Cancel" : "+ New Project"}
+          </button>
+        )}
       </div>
 
-      {showForm && (
+      {canManage && showForm && (
         <form
           onSubmit={handleCreate}
           className="bg-surface border border-border rounded-lg shadow-sm p-5 space-y-4"
@@ -235,13 +242,13 @@ export default function Projects() {
         <div className="text-center text-fg-dim py-12">Loading…</div>
       ) : (
         <>
-          <ProjectTable projects={active} onToggleArchive={toggleArchive} onToggleStar={toggleStar} />
+          <ProjectTable canManage={canManage} projects={active} onToggleArchive={toggleArchive} onToggleStar={toggleStar} />
           {archived.length > 0 && (
             <div>
               <h2 className="text-sm font-semibold text-fg-dim uppercase tracking-wide mb-2">
                 Archived
               </h2>
-              <ProjectTable
+              <ProjectTable canManage={canManage}
                 projects={archived}
                 onToggleArchive={toggleArchive}
                 onToggleStar={toggleStar}
@@ -278,7 +285,7 @@ function StarButton({ starred, onClick, title }) {
   );
 }
 
-function ProjectTable({ projects, onToggleArchive, onToggleStar }) {
+function ProjectTable({ projects, onToggleArchive, onToggleStar, canManage = true }) {
   if (projects.length === 0) return null;
   return (
     <div className="bg-surface border border-border rounded-lg shadow-sm overflow-hidden">
@@ -296,7 +303,7 @@ function ProjectTable({ projects, onToggleArchive, onToggleStar }) {
               Status
             </th>
             <th className="px-4 py-2.5 text-left text-xs font-medium text-fg-muted uppercase tracking-wide">
-              Tickets
+              {canManage ? "Tickets" : "My tickets"}
             </th>
             <th className="px-4 py-2.5 text-left text-xs font-medium text-fg-muted uppercase tracking-wide">
               Members
@@ -312,7 +319,7 @@ function ProjectTable({ projects, onToggleArchive, onToggleStar }) {
               </td>
               <td className="px-4 py-3">
                 <Link
-                  to={`/projects/${p.id}`}
+                  to={canManage ? `/projects/${p.id}` : `/projects/${p.id}/plan`}
                   className="font-medium text-brand hover:underline"
                 >
                   {p.name}
@@ -339,17 +346,27 @@ function ProjectTable({ projects, onToggleArchive, onToggleStar }) {
               </td>
               <td className="px-4 py-3 text-right space-x-2">
                 <Link
-                  to={`/projects/${p.id}`}
+                  to={`/projects/${p.id}/plan`}
                   className="text-xs text-brand hover:underline"
                 >
-                  Manage
+                  Plan
                 </Link>
-                <button
-                  onClick={() => onToggleArchive(p)}
-                  className="text-xs text-fg-dim hover:text-fg-muted"
-                >
-                  {p.status === "active" ? "Archive" : "Restore"}
-                </button>
+                {canManage && (
+                  <>
+                    <Link
+                      to={`/projects/${p.id}`}
+                      className="text-xs text-brand hover:underline"
+                    >
+                      Manage
+                    </Link>
+                    <button
+                      onClick={() => onToggleArchive(p)}
+                      className="text-xs text-fg-dim hover:text-fg-muted"
+                    >
+                      {p.status === "active" ? "Archive" : "Restore"}
+                    </button>
+                  </>
+                )}
               </td>
             </tr>
           ))}

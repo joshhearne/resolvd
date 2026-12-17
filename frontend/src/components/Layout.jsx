@@ -372,7 +372,7 @@ function Sidebar({ collapsed, transientOpen, onSetCollapsed, onSetTransient, use
       to: "/projects",
       label: "Projects",
       icon: Icon.Folder,
-      show: ["Admin", "Manager"].includes(user?.role),
+      show: ["Admin", "Manager", "Tech"].includes(user?.role),
     },
     { to: "/status", label: "Status", icon: Icon.Activity, show: true },
     {
