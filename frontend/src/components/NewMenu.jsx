@@ -47,7 +47,7 @@ export default function NewMenu({ user, projects = [] }) {
   const sourceTicketId = ticketMatch ? Number(ticketMatch[1]) : null;
 
   function goNewTicket() { navigate("/tickets/new"); }
-  function goNewProject() { navigate("/admin/projects"); }
+  function goNewProject() { navigate("/projects?new=1"); }
   function goNewInventory() { navigate("/inventory/new"); }
   function goNewConsumable() { navigate("/consumables?new=1"); }
   // Trove KB connected and this user may follow links into it (the
@@ -88,7 +88,7 @@ export default function NewMenu({ user, projects = [] }) {
   const items = [
     canSubmit && { label: "Ticket", description: "Open a new issue", onClick: goNewTicket },
     canSubmit && { label: "Task", description: "Personal follow-up (pops in place)", onClick: () => setTaskOpen(true), kind: "task" },
-    isAdminOrMgr && { label: "Project", description: "Admin → Projects", onClick: goNewProject },
+    isAdminOrMgr && { label: "Project", description: "Projects", onClick: goNewProject },
     isAgent && { label: "Inventory item", description: "Add an asset", onClick: goNewInventory },
     isAgent && { label: "Consumable", description: "Add a stocked part", onClick: goNewConsumable },
     isAgent && (troveKbWrite || localKb) && {

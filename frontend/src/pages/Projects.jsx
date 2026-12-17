@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import toast from "react-hot-toast";
 import { api } from "../utils/api";
 import { useBranding } from "../context/BrandingContext";
@@ -28,7 +28,17 @@ export default function Projects() {
     : "(shows vendor status/ref fields on tickets)";
   const [projects, setProjects] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [showForm, setShowForm] = useState(false);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [showForm, setShowForm] = useState(searchParams.get("new") === "1");
+  // "+ New → Project" in the top bar links here with ?new=1. Open the
+  // form (also when already on this page) and drop the flag from the URL.
+  useEffect(() => {
+    if (searchParams.get("new") !== "1") return;
+    setShowForm(true);
+    const next = new URLSearchParams(searchParams);
+    next.delete("new");
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams]);
   const [form, setForm] = useState({
     name: "",
     prefix: "",

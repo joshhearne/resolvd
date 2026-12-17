@@ -287,7 +287,6 @@ function CommentActionDropdown({ disabled, statuses, currentStatus, onPostAndSta
   const triggerRef = useRef(null);
   const panelRef = useRef(null);
   const items = (statuses || []).filter((s) => s.name !== currentStatus);
-  if (!items.length) return null;
   // Terminal statuses (Closed / Resolved equivalents) render in fg
   // colour; "Reopened" / non-terminal renders accent so the admin can
   // visually distinguish destructive-ish actions from forward motion.
@@ -354,6 +353,10 @@ function CommentActionDropdown({ disabled, statuses, currentStatus, onPostAndSta
       document.removeEventListener("keydown", onKey);
     };
   }, [open]);
+
+  // After the hooks: returning before them changes the hook count when
+  // the list empties and React unmounts the page.
+  if (!items.length) return null;
 
   return (
     <>

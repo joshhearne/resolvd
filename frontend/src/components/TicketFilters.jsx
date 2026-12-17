@@ -174,13 +174,16 @@ export function TicketFiltersModal({ open, filters, setFilters, projects, status
     if (open) setDraft(filters);
   }, [open, filters]);
 
-  if (!open) return null;
-
+  // Hooks must run on every render, so they sit above the early return:
+  // a hook after it changes the hook count when the modal opens and
+  // React unmounts the page.
   const [sourceList, setSourceList] = useState([]);
   useEffect(() => {
     if (!open || sourceList.length) return;
     api.get("/api/tickets/sources").then((r) => setSourceList(r || [])).catch(() => setSourceList([]));
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  if (!open) return null;
 
   function toggleArr(key, value) {
     setDraft((d) => {
