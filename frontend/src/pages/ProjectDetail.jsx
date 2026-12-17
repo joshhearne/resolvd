@@ -72,9 +72,14 @@ export default function ProjectDetail() {
   const [addSearch, setAddSearch] = useState("");
   const [addingSaving, setAddingSaving] = useState(false);
 
-  // Inline role edit
-  const [editingMember, setEditingMember] = useState(null); // user_id
-  const [editRoleValue, setEditRoleValue] = useState("");
+  // Role editing: the members grid unlocks, every row gets a role
+  // override select and agent box, checked rows can be set in one go, and
+  // one save sends every change.
+  const [rolesEditing, setRolesEditing] = useState(false);
+  const [roleDrafts, setRoleDrafts] = useState({}); // user_id -> { role_override, is_agent }
+  const [roleSelected, setRoleSelected] = useState(new Set());
+  const [batchRole, setBatchRole] = useState("");
+  const [savingRoles, setSavingRoles] = useState(false);
 
   useEffect(() => {
     Promise.all([api.get(`/api/projects/${id}`), api.get("/api/users")])
@@ -216,23 +221,65 @@ export default function ProjectDetail() {
     }
   }
 
-  async function saveRoleOverride(userId) {
+  function startRoleEdit() {
+    setRoleDrafts({});
+    setRoleSelected(new Set());
+    setBatchRole("");
+    setAddOpen(false);
+    setRolesEditing(true);
+  }
+
+  function cancelRoleEdit() {
+    setRolesEditing(false);
+    setRoleDrafts({});
+    setRoleSelected(new Set());
+  }
+
+  // Current value for a row: its draft if edited, else what's saved.
+  function draftOf(m) {
+    const d = roleDrafts[m.user_id] || {};
+    return {
+      role_override: d.role_override !== undefined ? d.role_override : (m.role_override || ""),
+      is_agent: d.is_agent !== undefined ? d.is_agent : !!m.is_agent,
+    };
+  }
+
+  function setDraft(userIds, patch) {
+    setRoleDrafts((prev) => {
+      const next = { ...prev };
+      for (const uid of userIds) {
+        const p = { ...(next[uid] || {}), ...patch };
+        // A Tech override makes the member an agent, as it does when adding.
+        if (patch.role_override === "Tech" && patch.is_agent === undefined) p.is_agent = true;
+        next[uid] = p;
+      }
+      return next;
+    });
+  }
+
+  function changedMembers() {
+    return (project?.members || []).flatMap((m) => {
+      const d = draftOf(m);
+      const change = {};
+      if ((d.role_override || null) !== (m.role_override || null)) change.role_override = d.role_override || null;
+      if (d.is_agent !== !!m.is_agent) change.is_agent = d.is_agent;
+      return Object.keys(change).length ? [{ user_id: m.user_id, ...change }] : [];
+    });
+  }
+
+  async function saveRoleEdits() {
+    const changes = changedMembers();
+    if (!changes.length) { cancelRoleEdit(); return; }
+    setSavingRoles(true);
     try {
-      await api.patch(`/api/projects/${id}/members/${userId}`, {
-        role_override: editRoleValue || null,
-      });
-      setProject((p) => ({
-        ...p,
-        members: p.members.map((m) =>
-          m.user_id === userId
-            ? { ...m, role_override: editRoleValue || null }
-            : m,
-        ),
-      }));
-      setEditingMember(null);
-      toast.success("Role updated");
+      const r = await api.patch(`/api/projects/${id}/members`, { changes });
+      setProject((p) => ({ ...p, members: r.members }));
+      cancelRoleEdit();
+      toast.success(`Updated ${r.updated} member${r.updated === 1 ? "" : "s"}`);
     } catch (err) {
       toast.error(err.message);
+    } finally {
+      setSavingRoles(false);
     }
   }
 
@@ -717,12 +764,21 @@ export default function ProjectDetail() {
       <div className="bg-surface border border-border rounded-lg shadow-sm">
         <div className="flex items-center justify-between px-5 py-3 border-b border-border">
           <h2 className="font-medium text-fg">Members</h2>
-          <button
-            onClick={() => setAddOpen((o) => !o)}
-            className="btn-secondary btn btn-sm text-xs"
-          >
-            {addOpen ? "Cancel" : "+ Add Member"}
-          </button>
+          {!rolesEditing && (
+            <div className="flex gap-2">
+              {(project.members || []).length > 0 && (
+                <button onClick={startRoleEdit} className="btn-secondary btn btn-sm text-xs">
+                  Edit roles
+                </button>
+              )}
+              <button
+                onClick={() => setAddOpen((o) => !o)}
+                className="btn-secondary btn btn-sm text-xs"
+              >
+                {addOpen ? "Cancel" : "+ Add Member"}
+              </button>
+            </div>
+          )}
         </div>
 
         {addOpen && (() => {
@@ -848,9 +904,67 @@ export default function ProjectDetail() {
             No members yet. All Admins have implicit access.
           </p>
         ) : (
+          <>
+          {rolesEditing && (() => {
+            const ids = [...roleSelected];
+            return (
+              <div className="flex flex-wrap items-center gap-2 px-5 py-3 border-b border-border bg-brand/5 text-xs">
+                <span className="font-medium text-fg">
+                  {ids.length ? `${ids.length} selected` : "Tick members to change several at once"}
+                </span>
+                <label htmlFor="batch-role" className="sr-only">Project override for selected members</label>
+                <select
+                  id="batch-role"
+                  value={batchRole}
+                  onChange={(e) => setBatchRole(e.target.value)}
+                  disabled={!ids.length}
+                  className="border border-border-strong rounded px-1.5 py-1 text-xs bg-surface disabled:opacity-50"
+                >
+                  <option value="">None (use global)</option>
+                  {ROLES.map((r) => <option key={r} value={r}>{r}</option>)}
+                </select>
+                <button
+                  type="button"
+                  disabled={!ids.length}
+                  onClick={() => setDraft(ids, { role_override: batchRole })}
+                  className="btn-secondary btn btn-sm text-xs disabled:opacity-50"
+                >
+                  Set override
+                </button>
+                <button
+                  type="button"
+                  disabled={!ids.length}
+                  onClick={() => setDraft(ids, { is_agent: true })}
+                  className="btn-secondary btn btn-sm text-xs disabled:opacity-50"
+                >
+                  Make agents
+                </button>
+                <button
+                  type="button"
+                  disabled={!ids.length}
+                  onClick={() => setDraft(ids, { is_agent: false })}
+                  className="btn-secondary btn btn-sm text-xs disabled:opacity-50"
+                >
+                  Not agents
+                </button>
+              </div>
+            );
+          })()}
+          <div className="overflow-x-auto">
           <table className="min-w-full divide-y divide-border">
             <thead className="bg-surface-2">
               <tr>
+                {rolesEditing && (
+                  <th className="pl-5 py-2 w-8">
+                    <input
+                      type="checkbox"
+                      aria-label="Select all members"
+                      checked={roleSelected.size > 0 && roleSelected.size === (project.members || []).length}
+                      ref={(el) => { if (el) el.indeterminate = roleSelected.size > 0 && roleSelected.size < (project.members || []).length; }}
+                      onChange={(e) => setRoleSelected(e.target.checked ? new Set((project.members || []).map((m) => m.user_id)) : new Set())}
+                    />
+                  </th>
+                )}
                 <th className="px-5 py-2 text-left text-xs font-medium text-fg-muted uppercase tracking-wide">
                   User
                 </th>
@@ -873,8 +987,25 @@ export default function ProjectDetail() {
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-50">
-              {(project.members || []).map((m) => (
-                <tr key={m.user_id} className="hover:bg-surface-2">
+              {(project.members || []).map((m) => {
+                const d = rolesEditing ? draftOf(m) : { role_override: m.role_override || "", is_agent: !!m.is_agent };
+                const changed = rolesEditing && ((d.role_override || null) !== (m.role_override || null) || d.is_agent !== !!m.is_agent);
+                return (
+                <tr key={m.user_id} className={changed ? "bg-amber-500/10" : "hover:bg-surface-2"}>
+                  {rolesEditing && (
+                    <td className="pl-5 py-3">
+                      <input
+                        type="checkbox"
+                        aria-label={`Select ${m.display_name}`}
+                        checked={roleSelected.has(m.user_id)}
+                        onChange={(e) => setRoleSelected((prev) => {
+                          const next = new Set(prev);
+                          if (e.target.checked) next.add(m.user_id); else next.delete(m.user_id);
+                          return next;
+                        })}
+                      />
+                    </td>
+                  )}
                   <td className="px-5 py-3">
                     <div className="text-sm font-medium text-fg">
                       {m.display_name}
@@ -885,75 +1016,73 @@ export default function ProjectDetail() {
                     <RolePill role={m.global_role} />
                   </td>
                   <td className="px-5 py-3">
-                    {editingMember === m.user_id ? (
-                      <div className="flex items-center gap-1.5">
-                        <select
-                          value={editRoleValue}
-                          onChange={(e) => setEditRoleValue(e.target.value)}
-                          className="border border-border-strong rounded px-1.5 py-0.5 text-xs focus:outline-none focus:ring-1 focus:ring-brand/40"
-                        >
-                          <option value="">None (use global)</option>
-                          {ROLES.map((r) => (
-                            <option key={r} value={r}>
-                              {r}
-                            </option>
-                          ))}
-                        </select>
-                        <button
-                          onClick={() => saveRoleOverride(m.user_id)}
-                          className="text-xs text-brand hover:underline"
-                        >
-                          Save
-                        </button>
-                        <button
-                          onClick={() => setEditingMember(null)}
-                          className="text-xs text-fg-dim hover:text-fg-muted"
-                        >
-                          ×
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        onClick={() => {
-                          setEditingMember(m.user_id);
-                          setEditRoleValue(m.role_override || "");
-                        }}
-                        className="text-left group"
+                    {rolesEditing ? (
+                      <select
+                        value={d.role_override}
+                        onChange={(e) => setDraft([m.user_id], { role_override: e.target.value })}
+                        aria-label={`Project override for ${m.display_name}`}
+                        className="border border-border-strong rounded px-1.5 py-1 text-xs bg-surface focus:outline-none focus:ring-1 focus:ring-brand/40"
                       >
-                        {m.role_override ? (
-                          <RolePill role={m.role_override} />
-                        ) : (
-                          <span className="text-xs text-fg-dim group-hover:text-brand">
-                            —
-                          </span>
-                        )}
-                      </button>
+                        <option value="">None (use global)</option>
+                        {ROLES.map((r) => (
+                          <option key={r} value={r}>
+                            {r}
+                          </option>
+                        ))}
+                      </select>
+                    ) : m.role_override ? (
+                      <RolePill role={m.role_override} />
+                    ) : (
+                      <span className="text-xs text-fg-dim">—</span>
                     )}
                   </td>
                   <td className="px-5 py-3">
-                    <RolePill role={m.role_override || m.global_role} />
+                    <RolePill role={d.role_override || m.global_role} />
                   </td>
                   <td className="px-5 py-3">
                     <input
                       type="checkbox"
-                      checked={!!m.is_agent}
-                      onChange={(e) => toggleAgent(m.user_id, e.target.checked)}
-                      aria-label="Agent"
+                      checked={d.is_agent}
+                      onChange={(e) => rolesEditing
+                        ? setDraft([m.user_id], { is_agent: e.target.checked })
+                        : toggleAgent(m.user_id, e.target.checked)}
+                      aria-label={`Agent: ${m.display_name}`}
                       title="Eligible for ticket assignment within this project"
                     />
                   </td>
                   <td className="px-5 py-3 text-right">
-                    <button
-                      onClick={() => removeMember(m.user_id)}
-                      className="text-xs text-fg-dim hover:text-red-500 transition-colors"
-                    >
-                      Remove
-                    </button>
+                    {!rolesEditing && (
+                      <button
+                        onClick={() => removeMember(m.user_id)}
+                        className="text-xs text-fg-dim hover:text-red-500 transition-colors"
+                      >
+                        Remove
+                      </button>
+                    )}
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
+          </div>
+          {rolesEditing && (() => {
+            const n = changedMembers().length;
+            return (
+              <div className="flex flex-wrap items-center justify-end gap-2 px-5 py-3 border-t border-border">
+                <span className="mr-auto text-xs text-fg-muted">
+                  {n ? `${n} member${n === 1 ? "" : "s"} changed` : "No changes yet"}
+                </span>
+                <button onClick={cancelRoleEdit} disabled={savingRoles} className="btn-secondary btn btn-sm">
+                  Cancel
+                </button>
+                <button onClick={saveRoleEdits} disabled={savingRoles || !n} className="btn-primary btn btn-sm disabled:opacity-50">
+                  {savingRoles ? "Saving…" : `Save changes${n ? ` (${n})` : ""}`}
+                </button>
+              </div>
+            );
+          })()}
+          </>
         )}
       </div>
 
