@@ -254,6 +254,10 @@ async function initSchema() {
     // them (plus their own submissions and tickets they follow). Admin /
     // Manager, globally or by project role override, still see them all.
     await client.query(`ALTER TABLE projects ADD COLUMN IF NOT EXISTS private_tickets BOOLEAN NOT NULL DEFAULT FALSE`);
+    // Ticket import: the ticket's id in the system it came from. Kept for
+    // search and so re-importing the same file skips what's already here.
+    await client.query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS legacy_ref TEXT`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_tickets_legacy_ref ON tickets(project_id, legacy_ref) WHERE legacy_ref IS NOT NULL`);
     // Per-project mention/follower scope overrides. NULL means "inherit
     // the org-wide default from branding". TRUE/FALSE explicitly overrides
     // it for this project. Admins (global role) bypass the gate either way.
@@ -3518,6 +3522,25 @@ Thanks,
         WHERE t.source = 'web' AND EXISTS (SELECT 1 FROM ticket_schedule_runs r WHERE r.ticket_id = t.id)`);
     }
     await client.query(`CREATE INDEX IF NOT EXISTS idx_tickets_source ON tickets(source)`);
+    // 'import' (Admin → Import → Tickets) joined the list later: widen the
+    // CHECK once, on databases created before it.
+    await client.query(`
+      DO $$
+      DECLARE c TEXT;
+      BEGIN
+        SELECT con.conname INTO c
+          FROM pg_constraint con
+         WHERE con.conrelid = 'tickets'::regclass AND con.contype = 'c'
+           AND pg_get_constraintdef(con.oid) LIKE '%''alert''%'
+           AND pg_get_constraintdef(con.oid) LIKE '%source%'
+           AND pg_get_constraintdef(con.oid) NOT LIKE '%''import''%';
+        IF c IS NOT NULL THEN
+          EXECUTE format('ALTER TABLE tickets DROP CONSTRAINT %I', c);
+          ALTER TABLE tickets ADD CONSTRAINT tickets_source_check
+            CHECK (source IN ('web','email','email_forwarded','phone','sms','teams','scheduled','api','alert','import'));
+        END IF;
+      END $$;
+    `);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_tickets_due_at ON tickets(due_at) WHERE due_at IS NOT NULL`);
 
     // Org-wide SLA rules (single row).

@@ -16,6 +16,7 @@ const TICKET_SOURCES = [
   { key: 'scheduled',       label: 'Scheduled ticket',           manual: false },
   { key: 'api',             label: 'API',                        manual: false },
   { key: 'alert',           label: 'Monitoring alert',           manual: false },
+  { key: 'import',          label: 'Imported',                   manual: false },
 ];
 
 const SOURCE_KEYS = TICKET_SOURCES.map((s) => s.key);
