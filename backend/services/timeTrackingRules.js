@@ -16,6 +16,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   default_visibility: 'private',
   visibility_choice: 'admins',
   min_note_chars: 10,
+  estimate_default_unit: 'days',
   billable_by_default: false,
   billing_round_increment: 1,
   billing_round_mode: 'up',
@@ -216,6 +217,10 @@ function cleanSettingsPatch(body) {
     const n = Number(body.warn_after_minutes);
     if (!Number.isInteger(n) || n < 0 || n > 24 * 60) bad('warn_after_minutes must be 0–1440');
     out.warn_after_minutes = n;
+  }
+  if (body.estimate_default_unit !== undefined) {
+    if (!['minutes', 'hours', 'days'].includes(body.estimate_default_unit)) bad('estimate_default_unit must be minutes, hours or days');
+    out.estimate_default_unit = body.estimate_default_unit;
   }
   if (body.min_note_chars !== undefined) {
     const n = Number(body.min_note_chars);

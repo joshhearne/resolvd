@@ -275,6 +275,30 @@ async function initSchema() {
       )
     `);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_ticket_dependencies_blocked ON ticket_dependencies(blocked_id)`);
+    // Priority & Scheduling (project-management projects). Impact and
+    // urgency on a 5-step "less → more" scale; they drive the 1–5
+    // priority (services/priorityMatrix.js). The legacy 3-step
+    // impact/urgency columns are kept in step so other views still read.
+    await client.query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS impact_level SMALLINT`);
+    await client.query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS urgency_level SMALLINT`);
+    await client.query(`DO $$ BEGIN
+      ALTER TABLE tickets ADD CONSTRAINT tickets_impact_level_check CHECK (impact_level BETWEEN 1 AND 5);
+    EXCEPTION WHEN duplicate_object THEN NULL; END $$`);
+    await client.query(`DO $$ BEGIN
+      ALTER TABLE tickets ADD CONSTRAINT tickets_urgency_level_check CHECK (urgency_level BETWEEN 1 AND 5);
+    EXCEPTION WHEN duplicate_object THEN NULL; END $$`);
+    // Time needed, in business time (services/schedule.js).
+    await client.query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS estimate_value NUMERIC(10,2)`);
+    await client.query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS estimate_unit TEXT`);
+    await client.query(`DO $$ BEGIN
+      ALTER TABLE tickets ADD CONSTRAINT tickets_estimate_unit_check CHECK (estimate_unit IN ('minutes','hours','days'));
+    EXCEPTION WHEN duplicate_object THEN NULL; END $$`);
+    // Default unit for time needed: per project (NULL = org default), and
+    // org-wide on time_tracking_settings (added with that table below).
+    await client.query(`ALTER TABLE projects ADD COLUMN IF NOT EXISTS estimate_default_unit TEXT`);
+    await client.query(`DO $$ BEGIN
+      ALTER TABLE projects ADD CONSTRAINT projects_estimate_default_unit_check CHECK (estimate_default_unit IN ('minutes','hours','days'));
+    EXCEPTION WHEN duplicate_object THEN NULL; END $$`);
     // Per-project mention/follower scope overrides. NULL means "inherit
     // the org-wide default from branding". TRUE/FALSE explicitly overrides
     // it for this project. Admins (global role) bypass the gate either way.
@@ -3843,6 +3867,8 @@ Thanks,
     // on read to entries flagged billable; logged minutes never change.
     await client.query(`ALTER TABLE time_tracking_settings ADD COLUMN IF NOT EXISTS billable_by_default BOOLEAN NOT NULL DEFAULT FALSE`);
     await client.query(`ALTER TABLE time_tracking_settings ADD COLUMN IF NOT EXISTS billing_round_increment INTEGER NOT NULL DEFAULT 1`);
+    // Org default unit for a ticket's "time needed" (projects can override).
+    await client.query(`ALTER TABLE time_tracking_settings ADD COLUMN IF NOT EXISTS estimate_default_unit TEXT NOT NULL DEFAULT 'days'`);
     await client.query(`ALTER TABLE time_tracking_settings ADD COLUMN IF NOT EXISTS billing_round_mode TEXT NOT NULL DEFAULT 'up'`);
     await client.query(`ALTER TABLE time_tracking_settings ADD COLUMN IF NOT EXISTS billing_session_minimum INTEGER NOT NULL DEFAULT 0`);
     await client.query(`ALTER TABLE time_tracking_settings ADD COLUMN IF NOT EXISTS billing_ticket_minimum INTEGER NOT NULL DEFAULT 0`);

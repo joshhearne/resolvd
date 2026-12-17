@@ -28,6 +28,8 @@ import {
   DEFAULT_EXTERNAL_STATUSES,
 } from "../context/StatusesContext";
 import PriorityBadge from "../components/PriorityBadge";
+import TicketLinkPicker from "../components/TicketLinkPicker";
+import PrioritySliders, { EstimateInput, formatEstimate, legacyToLevel } from "../components/PrioritySliders";
 import StatusBadge from "../components/StatusBadge";
 import MarkdownEditor from "../components/MarkdownEditor";
 import MarkdownContent from "../components/MarkdownContent";
@@ -644,8 +646,8 @@ function DependencyRow({ d, canEdit, onRemove }) {
 function DependenciesCard({ ticketId, projectId, onChange }) {
   const [data, setData] = useState(null);
   const [adding, setAdding] = useState(null); // 'blocked_by' | 'blocking' | null
-  const [ref, setRef] = useState("");
   const [busy, setBusy] = useState(false);
+  const [align, setAlign] = useState(null); // date line-up offer after linking
 
   const load = useCallback(async () => {
     try {
@@ -659,14 +661,12 @@ function DependenciesCard({ ticketId, projectId, onChange }) {
   if (!data) return null;
   const openBlockers = data.blocked_by.filter((d) => !d.complete);
 
-  async function add(e) {
-    e.preventDefault();
-    if (!ref.trim()) return;
+  async function add(target) {
     setBusy(true);
     try {
-      await api.post(`/api/tickets/${ticketId}/dependencies`, { [adding]: ref.trim() });
-      setRef("");
+      const r = await api.post(`/api/tickets/${ticketId}/dependencies`, { [adding]: target.id ?? target.ref });
       setAdding(null);
+      setAlign(r?.alignment || null);
       await load();
       onChange?.();
     } catch (err) {
@@ -675,6 +675,22 @@ function DependenciesCard({ ticketId, projectId, onChange }) {
       setBusy(false);
     }
   }
+  async function lineUp(move) {
+    setBusy(true);
+    try {
+      const r = await api.post(`/api/tickets/${ticketId}/dependencies/${align.dependency_id}/align`, { move });
+      const refs = (r.moved || []).map((m) => m.ref);
+      toast.success(`Dates moved: ${refs.join(", ")}`);
+      setAlign(null);
+      await load();
+      onChange?.();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  const day = (d) => (d ? new Date(d).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" }) : "—");
   async function remove(d) {
     try {
       await api.delete(`/api/tickets/${ticketId}/dependencies/${d.dependency_id}`);
@@ -690,7 +706,7 @@ function DependenciesCard({ ticketId, projectId, onChange }) {
       <div className="flex items-center justify-between">
         <h3 className="text-xs font-semibold uppercase tracking-wide text-fg-dim" title={hint}>{title}</h3>
         {data.can_edit && adding !== key && (
-          <button onClick={() => { setAdding(key); setRef(""); }} className="text-xs text-brand hover:underline">Add</button>
+          <button onClick={() => { setAdding(key); setAlign(null); }} className="text-xs text-brand hover:underline">Add</button>
         )}
       </div>
       {list.length > 0 ? (
@@ -701,18 +717,13 @@ function DependenciesCard({ ticketId, projectId, onChange }) {
         <p className="mt-1 text-xs text-fg-dim">None</p>
       )}
       {adding === key && (
-        <form onSubmit={add} className="mt-2 flex gap-2">
-          <input
-            autoFocus
-            value={ref}
-            onChange={(e) => setRef(e.target.value)}
-            placeholder="Ticket ref, e.g. PRJ-1042"
-            aria-label={`${title}: ticket ref`}
-            className="min-w-0 flex-1 border border-border-strong rounded-md px-2 py-1 text-sm bg-surface"
-          />
-          <button type="submit" disabled={busy || !ref.trim()} className="btn-primary btn btn-sm">Link</button>
-          <button type="button" onClick={() => setAdding(null)} className="btn-secondary btn btn-sm">×</button>
-        </form>
+        <TicketLinkPicker
+          ticketId={ticketId}
+          label={`${title}: find a ticket`}
+          busy={busy}
+          onPick={add}
+          onCancel={() => setAdding(null)}
+        />
       )}
     </div>
   );
@@ -735,8 +746,152 @@ function DependenciesCard({ ticketId, projectId, onChange }) {
           {data.blocking.filter((d) => !d.complete).length} ticket{data.blocking.filter((d) => !d.complete).length === 1 ? " is" : "s are"} waiting on this one.
         </p>
       )}
+      {align && (
+        <div className="rounded-md border border-brand/40 bg-brand/5 p-3 text-xs space-y-2" role="region" aria-label="Line up the dates">
+          <p className="font-medium text-fg">Line up the dates?</p>
+          {align.follower && (
+            <button
+              onClick={() => lineUp("follower")}
+              disabled={busy}
+              className="block w-full rounded-md border border-border bg-surface px-2.5 py-2 text-left hover:border-brand"
+            >
+              <span className="font-mono">{align.follower.ref}</span> starts {day(align.follower.start_at)} and is due {day(align.follower.due_at)}
+              <span className="block text-fg-muted">Starts once the ticket it waits on is due, keeping its time needed.</span>
+            </button>
+          )}
+          {align.leader && (
+            <button
+              onClick={() => lineUp("leader")}
+              disabled={busy}
+              className="block w-full rounded-md border border-border bg-surface px-2.5 py-2 text-left hover:border-brand"
+            >
+              <span className="font-mono">{align.leader.ref}</span> is due {day(align.leader.due_at)}
+              {align.leader.start_at && <> and starts {day(align.leader.start_at)}</>}
+              <span className="block text-fg-muted">Finishes before the ticket waiting on it starts.</span>
+            </button>
+          )}
+          <button onClick={() => setAlign(null)} className="text-fg-muted hover:underline">Keep the dates as they are</button>
+        </div>
+      )}
       {section("blocked_by", "Blocked by", "This ticket can't start until these are complete", data.blocked_by)}
       {section("blocking", "Waiting on this", "These can't start until this ticket is complete", data.blocking)}
+    </div>
+  );
+}
+
+// Time needed (project-management projects): business-time amount + unit.
+function EstimateField({ ticket, canEdit, saving, onSave, defaultUnit }) {
+  const [editing, setEditing] = useState(false);
+  const [value, setValue] = useState("");
+  const [unit, setUnit] = useState(defaultUnit || "days");
+  if (editing) {
+    return (
+      <div className="space-y-2">
+        <EstimateInput
+          idPrefix={`est-${ticket.id}`}
+          value={value}
+          unit={unit}
+          onChange={(v) => { setValue(v.value); setUnit(v.unit); }}
+        />
+        <div className="flex gap-2">
+          <button
+            onClick={async () => {
+              await onSave(Number(value) > 0
+                ? { estimate_value: Number(value), estimate_unit: unit }
+                : { estimate_value: null });
+              setEditing(false);
+            }}
+            disabled={saving}
+            className="btn-primary btn btn-sm"
+          >
+            Save
+          </button>
+          <button onClick={() => setEditing(false)} className="btn-secondary btn btn-sm">×</button>
+        </div>
+        <p className="text-[11px] text-fg-dim">Saving moves the due date to match, counted from the start.</p>
+      </div>
+    );
+  }
+  const label = formatEstimate(ticket.estimate_value, ticket.estimate_unit);
+  return (
+    <div className="flex items-center justify-between gap-2">
+      <span className="text-sm text-fg">{label || <span className="text-fg-dim">—</span>}</span>
+      {canEdit && (
+        <button
+          onClick={() => {
+            setValue(ticket.estimate_value != null ? String(Number(ticket.estimate_value)) : "");
+            setUnit(ticket.estimate_unit || defaultUnit || "days");
+            setEditing(true);
+          }}
+          className="text-xs text-brand hover:underline"
+        >
+          {label ? "Edit" : "Set"}
+        </button>
+      )}
+    </div>
+  );
+}
+
+// Priority & Scheduling (project-management projects): impact / urgency /
+// priority sliders, then the start date, due date and time needed.
+function PriorityScheduleCard({ ticket, canEdit, canOverride, saving, onSave, defaultUnit }) {
+  const fromTicket = () => ({
+    impact_level: ticket.impact_level ?? legacyToLevel(ticket.impact),
+    urgency_level: ticket.urgency_level ?? legacyToLevel(ticket.urgency),
+    priority_override: ticket.priority_override ?? null,
+  });
+  const [draft, setDraft] = useState(fromTicket);
+  useEffect(() => {
+    setDraft(fromTicket());
+  }, [ticket.impact_level, ticket.urgency_level, ticket.impact, ticket.urgency, ticket.priority_override]); // eslint-disable-line react-hooks/exhaustive-deps
+  const base = fromTicket();
+  const dirty = draft.impact_level !== base.impact_level
+    || draft.urgency_level !== base.urgency_level
+    || (draft.priority_override ?? null) !== (base.priority_override ?? null);
+
+  return (
+    <div className="bg-surface rounded-lg border border-border shadow-sm p-4 space-y-4">
+      <h2 className="text-sm font-semibold text-fg">Priority &amp; Scheduling</h2>
+      <PrioritySliders
+        idPrefix={`prio-${ticket.id}`}
+        impact={draft.impact_level}
+        urgency={draft.urgency_level}
+        override={draft.priority_override}
+        canOverride={canOverride}
+        disabled={!canEdit}
+        onChange={(v) => setDraft((d) => ({ ...d, ...v }))}
+      />
+      {dirty && (
+        <div className="flex justify-end gap-2">
+          <button onClick={() => setDraft(base)} className="btn-secondary btn btn-sm">Reset</button>
+          <button
+            onClick={() => onSave({
+              impact_level: draft.impact_level,
+              urgency_level: draft.urgency_level,
+              ...(canOverride ? { priority_override: draft.priority_override } : {}),
+            })}
+            disabled={saving}
+            className="btn-primary btn btn-sm"
+          >
+            Save priority
+          </button>
+        </div>
+      )}
+      <dl className="space-y-3 border-t border-border pt-3">
+        <Field label="Start date">
+          <StartDateField ticket={ticket} canEdit={canEdit} saving={saving} onSave={onSave} />
+        </Field>
+        <Field label="Due date">
+          <DueDateField ticket={ticket} canEdit={canEdit} saving={saving} onSave={onSave} />
+        </Field>
+        <Field label="Time needed">
+          <EstimateField ticket={ticket} canEdit={canEdit} saving={saving} onSave={onSave} defaultUnit={defaultUnit} />
+        </Field>
+      </dl>
+      <p className="text-[11px] text-fg-dim">
+        Moving the start keeps the time needed, so the due date moves with it. Tickets waiting on this one are
+        pushed back if they would start before it&apos;s due.
+      </p>
     </div>
   );
 }
@@ -952,6 +1107,7 @@ export default function TicketDetail() {
   }
 
   const [project, setProject] = useState(null);
+  const [depsVersion, setDepsVersion] = useState(0);
   useEffect(() => {
     if (!isAdmin || !ticket?.project_id) return;
     api.get(`/api/projects/${ticket.project_id}`)
@@ -1322,7 +1478,13 @@ export default function TicketDetail() {
       setAuditLog(audit);
       const cmts = await api.get(`/api/tickets/${id}/comments`);
       setComments(cmts);
-      toast.success("Saved");
+      const moved = updated.schedule_moved || [];
+      if (moved.length) {
+        toast.success(`Saved. Pushed back ${moved.length} linked ticket${moved.length === 1 ? "" : "s"}: ${moved.map((m) => m.ref).join(", ")}`, { duration: 6000 });
+        setDepsVersion((v) => v + 1);
+      } else {
+        toast.success("Saved");
+      }
     } catch (err) {
       toast.error(err.message);
     } finally {
@@ -1953,9 +2115,11 @@ export default function TicketDetail() {
               </>
             )}
           </p>
-          <div className="mt-1.5">
-            <SlaTimer ticket={ticket} />
-          </div>
+          {!ticket.project_management && (
+            <div className="mt-1.5">
+              <SlaTimer ticket={ticket} />
+            </div>
+          )}
           {canHandleNotes && (
             <TimeTracker
               ticketId={ticket.id}
@@ -3242,7 +3406,17 @@ export default function TicketDetail() {
 
         {/* Right: metadata panel */}
         <div className="space-y-4">
-          {/* Priority */}
+          {/* Priority (Priority & Scheduling on project-management projects) */}
+          {ticket.project_management ? (
+            <PriorityScheduleCard
+              ticket={ticket}
+              canEdit={canEdit && isAdmin}
+              canOverride={isAdmin}
+              saving={saving}
+              onSave={patch}
+              defaultUnit={project?.estimate_default_unit || project?.org_estimate_default_unit || "days"}
+            />
+          ) : (
           <div className="bg-surface rounded-lg border border-border shadow-sm p-4 space-y-3">
             <h2 className="text-sm font-semibold text-fg">Priority</h2>
             <dl className="space-y-3">
@@ -3415,10 +3589,16 @@ export default function TicketDetail() {
               </Field>
             </dl>
           </div>
+          )}
 
           {/* Blocking / trailing tickets (project-management projects) */}
           {ticket.project_management && (
-            <DependenciesCard ticketId={ticket.id} projectId={ticket.project_id} />
+            <DependenciesCard
+              key={depsVersion}
+              ticketId={ticket.id}
+              projectId={ticket.project_id}
+              onChange={loadTicket}
+            />
           )}
 
           {/* Linked asset (per-project gated) */}
@@ -3578,12 +3758,12 @@ export default function TicketDetail() {
                   />
                 </Field>
               )}
-              {(ticket.start_at || (isAdmin && ticket.project_management)) && (
+              {ticket.start_at && !ticket.project_management && (
                 <Field label="Start date">
                   <StartDateField ticket={ticket} canEdit={isAdmin} saving={saving} onSave={patch} />
                 </Field>
               )}
-              {(isAdmin || ticket.due_at) && (
+              {(isAdmin || ticket.due_at) && !ticket.project_management && (
                 <Field label="Due date">
                   <DueDateField ticket={ticket} canEdit={isAdmin} saving={saving} onSave={patch} />
                 </Field>

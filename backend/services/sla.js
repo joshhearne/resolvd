@@ -141,8 +141,31 @@ async function ticketForRules(client, ticketId) {
 // same transaction as the INSERT. Applies the org SLA rules (slaDrops):
 // a dropped clock gets no due / warn time, so warnings and breaches
 // never fire for it.
+// Clear every SLA clock on a ticket (used when it lands in a
+// project-management project).
+async function clearSla(db, ticketId) {
+  await db.query(
+    `UPDATE tickets
+        SET sla_response_due_at = NULL, sla_resolve_due_at = NULL,
+            sla_response_warn_at = NULL, sla_resolve_warn_at = NULL,
+            sla_response_warned = FALSE, sla_resolve_warned = FALSE,
+            sla_response_breached = FALSE, sla_resolve_breached = FALSE
+      WHERE id = $1`,
+    [ticketId]
+  );
+}
+
+// Project-management projects run without SLA clocks (planned work has
+// start / due dates instead), so they never get response / resolve times.
+async function slaOffForProject(db, projectId) {
+  if (!projectId) return false;
+  const r = await db.query('SELECT project_management FROM projects WHERE id = $1', [projectId]);
+  return r.rows[0]?.project_management === true;
+}
+
 async function applyPolicyOnCreate(client, { ticketId, priority, projectId, createdAt }) {
   const locationId = await stampLocation(client, ticketId);
+  if (await slaOffForProject(client, projectId)) return;
   const policy = await policyForTicket(client, priority, projectId);
   if (!policy) return;
   const bh = await businessHours.policyForSla(client, policy, locationId);
@@ -196,6 +219,7 @@ async function applyDueDateRule(client, ticketId) {
     return { changed: true, resolve: 'dropped' };
   }
   if (t.sla_resolve_due_at != null) return { changed: false };
+  if (await slaOffForProject(db, t.project_id)) return { changed: false };
   const policy = await policyForTicket(db, t.effective_priority, t.project_id);
   if (!policy) return { changed: false };
   const bh = await businessHours.policyForSla(db, policy, t.location_id);
@@ -463,6 +487,7 @@ function startScheduler() {
 }
 
 module.exports = {
+  slaOffForProject, clearSla,
   policyForTicket,
   applyPolicyOnCreate,
   applyDueDateRule,
