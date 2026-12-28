@@ -15,7 +15,13 @@ import { CustomerPrices, ContractProducts } from "./ProductsAdmin";
 const EMPTY = {
   name: "", billing_type_id: "", rate_card_id: "", starts_on: new Date().toISOString().slice(0, 10),
   ends_on: "", block_hours: "", block_period: "term", external_ref: "", notes: "", active: true,
-  fee_schedule: "none", fee_amount: "",
+  fee_schedule: "none", fee_amount: "", ticket_time: "default",
+};
+
+export const TICKET_TIME_LABEL = {
+  default: "Bills tickets by default",
+  pick: "Only tickets that pick it",
+  none: "No ticket time (products and fees only)",
 };
 
 export function feeLabel(c) {
@@ -42,6 +48,7 @@ function ContractForm({ initial, types, cards, onSave, onCancel }) {
       rate_card_id: f.rate_card_id ? Number(f.rate_card_id) : null,
       ends_on: f.ends_on || null,
       block_hours: block ? f.block_hours : null,
+      ticket_time: block && f.ticket_time === "none" ? "pick" : f.ticket_time || "default",
       fee_amount: f.fee_schedule === "none" ? null : f.fee_amount,
     });
   }
@@ -61,6 +68,19 @@ function ContractForm({ initial, types, cards, onSave, onCancel }) {
               <option key={t.id} value={t.id}>{t.name} — {behaviorLabel(t.behavior)}</option>
             ))}
           </select>
+        </label>
+        <label className="flex flex-col gap-1 text-xs text-fg-muted">
+          Ticket time
+          <select value={f.ticket_time || "default"} onChange={(e) => set({ ticket_time: e.target.value })} className="input py-1 text-sm">
+            <option value="default">{TICKET_TIME_LABEL.default}</option>
+            <option value="pick">{TICKET_TIME_LABEL.pick}</option>
+            <option value="none" disabled={block}>{TICKET_TIME_LABEL.none}</option>
+          </select>
+          <span className="text-fg-dim">
+            {(f.ticket_time || "default") === "default" && "Prices time on any of this customer's tickets that don't pick another contract."}
+            {f.ticket_time === "pick" && "Prices time only on tickets set to this contract (e.g. website work)."}
+            {f.ticket_time === "none" && "Never prices ticket time; use it for products and fees."}
+          </span>
         </label>
         <label className="flex flex-col gap-1 text-xs text-fg-muted">
           Rate card
@@ -175,7 +195,10 @@ export default function CompanyContracts({ company }) {
   }
 
   const today = new Date().toISOString().slice(0, 10);
-  const inForce = (contracts || []).find((c) => c.active && c.starts_on.slice(0, 10) <= today && (!c.ends_on || c.ends_on.slice(0, 10) >= today));
+  const live = (c) => c.active && c.starts_on.slice(0, 10) <= today && (!c.ends_on || c.ends_on.slice(0, 10) >= today);
+  const defaults = (contracts || []).filter((c) => live(c) && (c.ticket_time || "default") === "default");
+  // The one ticket time falls to when a ticket picks nothing: latest start.
+  const ticketDefault = [...defaults].sort((a, b) => (b.starts_on > a.starts_on ? 1 : b.starts_on < a.starts_on ? -1 : b.id - a.id))[0];
 
   return (
     <div className="space-y-3">
@@ -185,6 +208,18 @@ export default function CompanyContracts({ company }) {
         is pointed here directly. Time without a contract bills hourly at the
         default rate card.
       </p>
+      <p className="text-xs text-fg-muted">
+        A customer can hold several contracts at once. Set one to bill tickets
+        by default, set others (a website block, say) to bill only the tickets
+        that pick them, and keep product-only contracts off ticket time. The
+        contract is picked on each ticket, in its time log next to Bills to.
+      </p>
+      {defaults.length > 1 && (
+        <p className="text-xs text-amber-700 dark:text-amber-300">
+          {defaults.length} contracts bill tickets by default. Tickets that don't pick one use
+          "{ticketDefault?.name}" (the latest start). Set the others to "Only tickets that pick it".
+        </p>
+      )}
       {types.length === 0 && (
         <p className="text-xs text-amber-700 dark:text-amber-300">
           No bill types yet — add them under Admin → Time tracking → Bill types.
@@ -211,7 +246,8 @@ export default function CompanyContracts({ company }) {
             <li key={c.id} className={`border border-border rounded p-3 text-sm ${c.active ? "" : "opacity-60"}`}>
               <div className="flex flex-wrap items-center gap-2">
                 <b className="text-fg">{c.name}</b>
-                {inForce?.id === c.id && <span className="text-[10px] uppercase px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">In force</span>}
+                {live(c) && <span className="text-[10px] uppercase px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">In force</span>}
+                {ticketDefault?.id === c.id && <span className="text-[10px] uppercase px-1.5 py-0.5 rounded bg-brand/15 text-brand">Ticket default</span>}
                 <span className="text-xs text-fg-muted">
                   {c.billing_type_name === behaviorLabel(c.behavior)
                     ? c.billing_type_name
@@ -225,6 +261,7 @@ export default function CompanyContracts({ company }) {
               <div className="text-xs text-fg-muted mt-1 flex flex-wrap gap-x-4 gap-y-0.5">
                 <span>{c.starts_on.slice(0, 10)} → {c.ends_on ? c.ends_on.slice(0, 10) : "open-ended"}</span>
                 <span>Rate card: {c.rate_card_name || "default"}</span>
+                <span>Tickets: {TICKET_TIME_LABEL[c.ticket_time || "default"]}</span>
                 {feeLabel(c) && <span>Fee: <b className="text-fg">{feeLabel(c)}</b></span>}
                 {c.external_code && <span>Code: <span className="font-mono">{c.external_code}</span></span>}
                 {c.external_ref && <span>Ref: <span className="font-mono">{c.external_ref}</span></span>}

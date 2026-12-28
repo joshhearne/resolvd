@@ -21,6 +21,7 @@
 //   GET    /api/tickets/:id/time                  — entries + totals + caller's timer
 //                                                    (+ `billing` for Admin/Manager in MSP mode)
 //   PUT    /api/tickets/:id/billing-customer      — Admin/Manager { company_id|null }
+//   PUT    /api/tickets/:id/billing-contract      — Admin/Manager { contract_id|'none'|null }
 //   POST   /api/tickets/:id/time/approval         — Admin/Manager { approve, entry_ids? }
 //   POST   /api/tickets/:id/timer/start           — { auto?, trigger? } (auto honours settings)
 //   POST   /api/tickets/:id/timer/pause
@@ -233,6 +234,17 @@ ticketRouter.put('/:id/billing-customer', requireAuth, requireRole('Admin', 'Man
     await billingSvc.setTicketCustomer(req.ticketId, id == null || id === '' ? null : Number(id));
     res.json(await billingSvc.ticketBilling(req.ticketId));
   } catch (err) { fail(res, err, 'billing customer'); }
+});
+
+// PUT /api/tickets/:id/billing-contract { contract_id: id | 'none' | null }
+// — which of the customer's contracts prices this ticket's time. null
+// goes back to the customer's default contract.
+ticketRouter.put('/:id/billing-contract', requireAuth, requireRole('Admin', 'Manager'), requireTicketHandler, async (req, res) => {
+  try {
+    const v = req.body?.contract_id;
+    await billingSvc.setTicketContract(req.ticketId, v === 'none' ? 'none' : v == null || v === '' ? null : Number(v));
+    res.json(await billingSvc.ticketBilling(req.ticketId));
+  } catch (err) { fail(res, err, 'billing contract'); }
 });
 
 // POST /api/tickets/:id/time/approval { approve: bool, entry_ids?: [] }
