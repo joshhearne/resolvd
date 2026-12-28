@@ -295,11 +295,17 @@ async function cleanContract(body, existing) {
     const fee = out.fee_amount !== undefined ? out.fee_amount : existing?.fee_amount;
     if (!(Number(fee) > 0)) bad('Enter the fee amount');
   }
-  // A prepaid block needs its hours.
+  if (body.ticket_time !== undefined) {
+    if (!br.TICKET_TIME.includes(body.ticket_time)) bad('Ticket time must be default, pick or none');
+    out.ticket_time = body.ticket_time;
+  }
+  // A prepaid block needs its hours, and is drawn down by ticket time.
   const btId = out.billing_type_id ?? existing?.billing_type_id;
   const bt = (await pool.query('SELECT behavior FROM billing_types WHERE id = $1', [btId])).rows[0];
   const hours = out.block_hours !== undefined ? out.block_hours : existing?.block_hours;
   if (bt?.behavior === 'prepaid_block' && !hours) bad('A prepaid block contract needs its block hours');
+  const ticketTime = out.ticket_time ?? existing?.ticket_time ?? 'default';
+  if (bt?.behavior === 'prepaid_block' && ticketTime === 'none') bad('A prepaid block is used up by ticket time, so it has to bill tickets');
   return out;
 }
 
@@ -642,6 +648,7 @@ async function unmarkXeroInvoiced(numbers) {
 // customers needs the ticket-level pick.
 const CUSTOMER_SQL = `
   SELECT t.id AS ticket_id, t.project_id, t.billing_company_id,
+         t.billing_contract_id, t.billing_no_contract,
          COALESCE(t.billing_company_id, sp.company_id) AS customer_id
     FROM tickets t
 LEFT JOIN (
@@ -677,7 +684,38 @@ async function setTicketCustomer(ticketId, companyId) {
     const co = (await pool.query("SELECT id FROM companies WHERE id = $1 AND kind = 'customer'", [companyId])).rows[0];
     if (!co) bad('Customer not found');
   }
-  await pool.query('UPDATE tickets SET billing_company_id = $1 WHERE id = $2', [companyId, ticketId]);
+  await pool.query(
+    `UPDATE tickets SET billing_company_id = $1,
+            billing_contract_id = CASE WHEN billing_contract_id IN (SELECT id FROM contracts WHERE company_id = $1)
+                                       THEN billing_contract_id END
+      WHERE id = $2`,
+    [companyId, ticketId]
+  );
+}
+
+// Which contract prices a ticket's time: a contract id of the ticket's
+// customer, 'none' (hourly at the default rate card, no contract) or
+// null (the customer's default contract).
+async function setTicketContract(ticketId, choice) {
+  const cust = (await ticketCustomers([ticketId])).get(ticketId);
+  if (!cust) throw httpError(404, 'Ticket not found');
+  if (choice === 'none') {
+    await pool.query('UPDATE tickets SET billing_contract_id = NULL, billing_no_contract = TRUE WHERE id = $1', [ticketId]);
+    return;
+  }
+  if (choice == null || choice === '') {
+    await pool.query('UPDATE tickets SET billing_contract_id = NULL, billing_no_contract = FALSE WHERE id = $1', [ticketId]);
+    return;
+  }
+  if (!cust.customer_id) bad('Pick the customer this ticket bills to first');
+  const c = (await pool.query('SELECT id, company_id, ticket_time FROM contracts WHERE id = $1', [Number(choice)])).rows[0];
+  if (!c || c.company_id !== cust.customer_id) bad("That contract isn't one of this customer's");
+  if (c.ticket_time === 'none') bad("That contract doesn't bill ticket time (products and fees only)");
+  await pool.query('UPDATE tickets SET billing_contract_id = $1, billing_no_contract = FALSE WHERE id = $2', [c.id, ticketId]);
+}
+
+function choiceOf(cust) {
+  return { contract_id: cust?.billing_contract_id || null, none: !!cust?.billing_no_contract };
 }
 
 // --- Pricing ------------------------------------------------------------------
@@ -736,34 +774,39 @@ async function checkBlockAlerts({ companyIds } = {}) {
   const { notifyManagersAndAdmins } = require('./notifications');
   let sent = 0;
   for (const { company_id: companyId } of r.rows) {
-    const contract = br.contractOn(await loadContracts([companyId]), new Date(), tz);
-    if (!contract || contract.behavior !== 'prepaid_block') continue;
-    const usage = await blockUsage(contract, tz);
-    if (!usage.level) continue;
-    const levels = usage.level === 'exhausted' ? ['threshold', 'exhausted'] : ['threshold'];
-    const co = await pool.query('SELECT name, name_enc FROM companies WHERE id = $1', [companyId]);
-    await decryptRows('companies', co.rows);
-    const name = co.rows[0]?.name || 'Customer';
-    for (const level of levels) {
-      const ins = await pool.query(
-        `INSERT INTO contract_block_alerts (contract_id, period, level, used_minutes)
-         VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING contract_id`,
-        [contract.id, usage.period, level, usage.used_minutes]
-      );
-      if (!ins.rowCount) continue;
-      // Crossing both at once (one big entry): send only the stronger one.
-      if (level === 'threshold' && levels.length === 2) continue;
-      const hours = (m) => `${Math.round((m / 60) * 100) / 100} h`;
-      const when = usage.period === 'term' ? 'for the contract term' : `for ${usage.period}`;
-      await notifyManagersAndAdmins(pool, {
-        type: 'contract_block_alert',
-        title: level === 'exhausted'
-          ? `${name}: prepaid block used up ${when}`
-          : `${name}: prepaid block ${Math.round((usage.used_minutes / usage.block_minutes) * 100)}% used ${when}`,
-        body: `${hours(usage.used_minutes)} of ${hours(usage.block_minutes)} used on "${contract.name}".${level === 'exhausted' ? ' Further time bills as overage.' : ''}`,
-        data: { company_id: companyId, contract_id: contract.id },
-      });
-      sent += 1;
+    // Every block in force today: a customer can hold several (a
+    // website block beside a support block), each drawn down separately.
+    const today = require('./timeTrackingRules').localDay(new Date(), tz);
+    const blocks = (await loadContracts([companyId])).filter((c) => c.behavior === 'prepaid_block'
+      && c.active && br.toDay(c.starts_on) <= today && (!c.ends_on || br.toDay(c.ends_on) >= today));
+    for (const contract of blocks) {
+      const usage = await blockUsage(contract, tz);
+      if (!usage.level) continue;
+      const levels = usage.level === 'exhausted' ? ['threshold', 'exhausted'] : ['threshold'];
+      const co = await pool.query('SELECT name, name_enc FROM companies WHERE id = $1', [companyId]);
+      await decryptRows('companies', co.rows);
+      const name = co.rows[0]?.name || 'Customer';
+      for (const level of levels) {
+        const ins = await pool.query(
+          `INSERT INTO contract_block_alerts (contract_id, period, level, used_minutes)
+           VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING contract_id`,
+          [contract.id, usage.period, level, usage.used_minutes]
+        );
+        if (!ins.rowCount) continue;
+        // Crossing both at once (one big entry): send only the stronger one.
+        if (level === 'threshold' && levels.length === 2) continue;
+        const hours = (m) => `${Math.round((m / 60) * 100) / 100} h`;
+        const when = usage.period === 'term' ? 'for the contract term' : `for ${usage.period}`;
+        await notifyManagersAndAdmins(pool, {
+          type: 'contract_block_alert',
+          title: level === 'exhausted'
+            ? `${name}: prepaid block used up ${when}`
+            : `${name}: prepaid block ${Math.round((usage.used_minutes / usage.block_minutes) * 100)}% used ${when}`,
+          body: `${hours(usage.used_minutes)} of ${hours(usage.block_minutes)} used on "${contract.name}".${level === 'exhausted' ? ' Further time bills as overage.' : ''}`,
+          data: { company_id: companyId, contract_id: contract.id },
+        });
+        sent += 1;
+      }
     }
   }
   return { sent };
@@ -849,7 +892,7 @@ async function priceTickets(requestedIds, { tz } = {}) {
     const { units: tu } = br.billableUnits(mine, settings, { tz: zone });
     for (const u of tu) {
       const custContracts = contracts.filter((c) => c.company_id === cust?.customer_id);
-      const contract = br.contractOn(custContracts, u.at, zone);
+      const contract = br.ticketContract(custContracts, u.at, zone, choiceOf(cust));
       const card = (contract?.rate_card_id && cardById.get(contract.rate_card_id)) || defaultCard;
       u.ticket_id = id;
       u.ctx = {
@@ -910,7 +953,19 @@ async function ticketBilling(ticketId) {
     customer = r.rows[0] ? { id: r.rows[0].id, name: r.rows[0].name, source: cust.billing_company_id ? 'ticket' : 'project' } : null;
   }
   const contracts = companyId ? await loadContracts([companyId]) : [];
-  const current = br.contractOn(contracts, new Date(), tz);
+  const now = new Date();
+  const choice = choiceOf(cust);
+  const current = br.ticketContract(contracts, now, tz, choice);
+  const fallback = br.ticketContract(contracts, now, tz, {});
+  const today = require('./timeTrackingRules').localDay(now, tz);
+  // Contracts this ticket can bill to: in force today and taking time.
+  const options = contracts
+    .filter((c) => c.ticket_time !== 'none' && c.active && br.toDay(c.starts_on) <= today && (!c.ends_on || br.toDay(c.ends_on) >= today))
+    .map((c) => ({
+      id: c.id, name: c.name, billing_type: c.billing_type_name, behavior: c.behavior,
+      rate_card: c.rate_card_name, ticket_time: c.ticket_time,
+    }));
+  const picked = choice.contract_id ? contracts.find((c) => c.id === choice.contract_id) : null;
   const priced = await priceTickets([ticketId], { tz });
   return {
     currency: settings.billing_currency,
@@ -922,6 +977,15 @@ async function ticketBilling(ticketId) {
       behavior: current.behavior, rate_card: current.rate_card_name,
       block_usage: current.behavior === 'prepaid_block' ? await blockUsage(current, tz) : null,
     } : null,
+    // 'default' | 'contract' | 'none', plus what 'default' resolves to.
+    contract_choice: choice.none ? 'none' : choice.contract_id ? 'contract' : 'default',
+    contract_choice_id: choice.contract_id,
+    // A picked contract that has ended or been switched off: time after
+    // that bills under the default instead.
+    contract_choice_lapsed: !!(picked && current?.id !== picked.id) || (!!choice.contract_id && !picked),
+    picked_contract_name: picked?.name || null,
+    default_contract: fallback ? { id: fallback.id, name: fallback.name } : null,
+    contract_options: options,
     lines: Object.fromEntries(Object.entries(priced.byEntry).filter(([, l]) => l.ticket_id === ticketId)),
     topups: priced.topUps[ticketId] || [],
     totals: priced.byTicket[ticketId] || br.totals([]),
@@ -1136,6 +1200,7 @@ module.exports = {
   deleteBillingType,
   listContracts,
   contractFeesBetween,
+  setTicketContract,
   xeroInvoices,
   markXeroInvoiced,
   unmarkXeroInvoiced,

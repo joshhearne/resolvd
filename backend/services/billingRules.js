@@ -201,6 +201,32 @@ function contractOn(contracts, at, tz) {
     .sort((a, b) => (toDay(b.starts_on) > toDay(a.starts_on) ? 1 : -1))[0] || null;
 }
 
+// How a contract takes ticket time:
+//   default — bills any of the customer's tickets that don't pick another
+//   pick    — only tickets pointed at it (a website block, a project)
+//   none    — never; the contract is products / fees only
+const TICKET_TIME = ['default', 'pick', 'none'];
+
+function inForce(c, day) {
+  return c.active !== false && toDay(c.starts_on) <= day && (!c.ends_on || toDay(c.ends_on) >= day);
+}
+
+// Contract that prices a ticket's time on a date. `choice`:
+//   { contract_id } — that contract, while it's in force and takes time;
+//                     otherwise the default applies
+//   { none: true }  — no contract (hourly at the default rate card)
+//   {}              — the customer's default: among in-force contracts
+//                     that bill time by default, the latest start wins.
+function ticketContract(contracts, at, tz, choice = {}) {
+  if (choice.none) return null;
+  const day = tt.localDay(at, tz);
+  if (choice.contract_id) {
+    const picked = (contracts || []).find((c) => c.id === Number(choice.contract_id));
+    if (picked && (picked.ticket_time || 'default') !== 'none' && inForce(picked, day)) return picked;
+  }
+  return contractOn((contracts || []).filter((c) => (c.ticket_time || 'default') === 'default'), at, tz);
+}
+
 function toDay(v) {
   if (!v) return '';
   if (v instanceof Date) return v.toISOString().slice(0, 10);
@@ -308,6 +334,8 @@ module.exports = {
   priceUnits,
   totals,
   contractOn,
+  ticketContract,
+  TICKET_TIME,
   blockAlertLevel,
   toDay,
   money,

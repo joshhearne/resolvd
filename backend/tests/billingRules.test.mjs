@@ -151,6 +151,40 @@ describe('contractOn', () => {
   });
 });
 
+describe('ticketContract', () => {
+  const { ticketContract } = br;
+  // Support at $75/h by default, a website block (picked per ticket,
+  // and the newest, so it used to win), and a products-only contract.
+  const cs = [
+    { id: 1, starts_on: '2026-01-01', ends_on: null, active: true, ticket_time: 'default' },
+    { id: 2, starts_on: '2026-12-01', ends_on: null, active: true, ticket_time: 'pick' },
+    { id: 3, starts_on: '2026-12-10', ends_on: null, active: true, ticket_time: 'none' },
+    { id: 4, starts_on: '2026-01-01', ends_on: '2026-06-30', active: true, ticket_time: 'pick' },
+  ];
+  const at = '2026-12-17T15:00:00Z';
+  it('defaults to a contract that bills time by default, not the newest', () => {
+    expect(ticketContract(cs, at, 'UTC').id).toBe(1);
+    expect(ticketContract(cs, at, 'UTC', {}).id).toBe(1);
+  });
+  it('uses a picked contract while it is in force', () => {
+    expect(ticketContract(cs, at, 'UTC', { contract_id: 2 }).id).toBe(2);
+  });
+  it('falls back to the default when the pick has ended or takes no time', () => {
+    expect(ticketContract(cs, at, 'UTC', { contract_id: 4 }).id).toBe(1);
+    expect(ticketContract(cs, '2026-03-01T15:00:00Z', 'UTC', { contract_id: 4 }).id).toBe(4);
+    expect(ticketContract(cs, at, 'UTC', { contract_id: 3 }).id).toBe(1);
+  });
+  it('none means no contract', () => {
+    expect(ticketContract(cs, at, 'UTC', { none: true })).toBe(null);
+  });
+  it('no default contract means none', () => {
+    expect(ticketContract(cs.filter((c) => c.id !== 1), at, 'UTC')).toBe(null);
+  });
+  it('treats contracts without the field as default (older rows)', () => {
+    expect(ticketContract([{ id: 9, starts_on: '2026-01-01', active: true }], at, 'UTC').id).toBe(9);
+  });
+});
+
 describe('blockAlertLevel', () => {
   const { blockAlertLevel } = br;
   it('reports threshold and exhausted', () => {

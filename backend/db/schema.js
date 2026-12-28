@@ -4046,6 +4046,18 @@ Thanks,
     await client.query(`DO $$ BEGIN
       ALTER TABLE contracts ADD CONSTRAINT contracts_fee_schedule_check CHECK (fee_schedule IN ('none', 'one_time', 'monthly'));
     EXCEPTION WHEN duplicate_object THEN NULL; END $$`);
+    // Which tickets a contract prices (services/billingRules TICKET_TIME):
+    // 'default' (any ticket that doesn't pick another), 'pick' (only
+    // tickets pointed at it) or 'none' (products / fees only).
+    await client.query(`ALTER TABLE contracts ADD COLUMN IF NOT EXISTS ticket_time TEXT NOT NULL DEFAULT 'default'`);
+    await client.query(`DO $$ BEGIN
+      ALTER TABLE contracts ADD CONSTRAINT contracts_ticket_time_check CHECK (ticket_time IN ('default', 'pick', 'none'));
+    EXCEPTION WHEN duplicate_object THEN NULL; END $$`);
+    // A ticket's own contract choice: a contract of its customer, or
+    // billing_no_contract for plain hourly at the default rate card.
+    // Neither set = the customer's default contract.
+    await client.query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS billing_contract_id INTEGER REFERENCES contracts(id) ON DELETE SET NULL`);
+    await client.query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS billing_no_contract BOOLEAN NOT NULL DEFAULT FALSE`);
     // One row per alert sent, so each contract warns once per block period
     // per level ('threshold', 'exhausted').
     await client.query(`

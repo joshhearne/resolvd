@@ -110,8 +110,13 @@ export function PriceLine({ line, currency, logged }) {
 }
 
 // Customer / contract header for the time log (Admin/Manager, MSP mode).
-function BillingSummary({ billing, entries, onCustomer, onApproveAll }) {
+function BillingSummary({ billing, entries, onCustomer, onContract, onApproveAll }) {
   const { customer, candidates, contract, topups, currency, require_approval: requireApproval } = billing;
+  const options = billing.contract_options || [];
+  const choice = billing.contract_choice || "default";
+  const choiceValue = choice === "none" ? "none" : choice === "contract" ? String(billing.contract_choice_id) : "";
+  // Several contracts could take this time and nobody has picked: say so.
+  const needsPick = choice === "default" && options.length > 1;
   const pending = entries.filter((e) => e.billable && !e.approved_at && !e.invoiced_at).length;
   const usage = contract?.block_usage;
   return (
@@ -132,7 +137,35 @@ function BillingSummary({ billing, entries, onCustomer, onApproveAll }) {
         ) : (
           <b className="text-fg">{customer?.name || "No customer"}</b>
         )}
-        {contract ? (
+        {customer && (options.length > 0 || choice !== "default") ? (
+          <>
+            <span className="text-fg-muted">· contract</span>
+            <select
+              value={choiceValue}
+              onChange={(e) => onContract(e.target.value === "none" ? "none" : e.target.value ? Number(e.target.value) : null)}
+              className={`input py-0.5 w-auto max-w-full text-xs ${needsPick ? "border-amber-500" : ""}`}
+              aria-label="Contract"
+            >
+              <option value="">
+                Customer default{billing.default_contract ? ` (${billing.default_contract.name})` : " (none, standard rate)"}
+              </option>
+              {options.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} — {behaviorLabel(c.behavior)}{c.rate_card ? `, ${c.rate_card}` : ""}
+                </option>
+              ))}
+              {choice === "contract" && !options.some((c) => c.id === billing.contract_choice_id) && (
+                <option value={billing.contract_choice_id}>{billing.picked_contract_name || "Contract"} (not in force)</option>
+              )}
+              <option value="none">No contract (standard rate)</option>
+            </select>
+            {contract && (
+              <span className="text-fg-muted">
+                {behaviorLabel(contract.behavior)}{contract.rate_card ? `, ${contract.rate_card}` : ""}
+              </span>
+            )}
+          </>
+        ) : contract ? (
           <span className="text-fg-muted">
             · {contract.name} ({behaviorLabel(contract.behavior)}{contract.rate_card ? `, ${contract.rate_card}` : ""})
           </span>
@@ -147,6 +180,17 @@ function BillingSummary({ billing, entries, onCustomer, onApproveAll }) {
       </div>
       {!customer && candidates.length === 0 && (
         <p className="text-fg-dim">This ticket's project isn't linked to a customer (Admin → Companies → customer → Projects).</p>
+      )}
+      {needsPick && (
+        <p className="text-amber-700 dark:text-amber-300">
+          This customer has {options.length} contracts that can bill time. This ticket uses the default
+          {billing.default_contract ? ` (${billing.default_contract.name})` : ""}. Pick another if it's other work.
+        </p>
+      )}
+      {billing.contract_choice_lapsed && (
+        <p className="text-amber-700 dark:text-amber-300">
+          {billing.picked_contract_name || "The picked contract"} isn't in force today, so new time bills under the customer default.
+        </p>
       )}
       {usage && (
         <p className={usage.level === "exhausted" ? "text-red-600 dark:text-red-400" : usage.level === "threshold" ? "text-amber-700 dark:text-amber-300" : "text-fg-muted"}>
@@ -437,6 +481,18 @@ export default function TimeTracker({
     }
   }
 
+  async function setContract(contractId) {
+    if (entries.some((e) => e.invoiced_at)
+      && !window.confirm("Some of this ticket's time is already invoiced. Changing the contract re-prices how it shows here, but not the invoice already sent. Change it?")) return;
+    try {
+      const b = await api.put(`/api/tickets/${ticketId}/billing-contract`, { contract_id: contractId });
+      setBilling(b);
+      toast.success("Contract updated — this ticket's time is re-priced");
+    } catch (err) {
+      toast.error(err.message || "Could not change the contract");
+    }
+  }
+
   async function deleteEntry(entry) {
     if (!window.confirm("Delete this time entry?")) return;
     try {
@@ -493,6 +549,15 @@ export default function TimeTracker({
             · {fmtMinutes(totals.minutes)} logged
           </button>
         )}
+        {billing && billing.contract_choice === "default" && (billing.contract_options || []).length > 1 && panel !== "entries" && (
+          <button
+            onClick={() => setPanel("entries")}
+            className="text-amber-700 dark:text-amber-300 hover:underline"
+            title="This customer has more than one contract that can bill time"
+          >
+            · pick contract
+          </button>
+        )}
       </div>
 
       {warning && (
@@ -547,6 +612,7 @@ export default function TimeTracker({
               billing={billing}
               entries={entries}
               onCustomer={setCustomer}
+              onContract={setContract}
               onApproveAll={() => setApproval(undefined, true)}
             />
           )}
