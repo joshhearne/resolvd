@@ -68,6 +68,10 @@ services:
       - "127.0.0.1:8090:80"
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    labels:
+      # Bump when nginx.conf changes. Compose doesn't notice edits to a
+      # mounted file, so without this "up -d" keeps the old config running.
+      resolvd.nginx-config-rev: "2"
     networks:
       - internal
       - alert-intake
